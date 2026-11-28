@@ -16,14 +16,13 @@ from .utils.time_slot import CHINA_TIMEZONE, SystemClock
 
 class DynamicLifeStatePlugin(Star):
     def __init__(self, context: Context, config: AstrBotConfig):
-        self.context = context
+        super().__init__(context)
         self.config = config
         self.scheduler = None
         self.page_api = None
         self.service = None
 
     async def initialize(self):
-        super().__init__(self.context)
         self.service = LifeStateService(
             StarTools.get_data_dir(PLUGIN_NAME),
             self.config,
@@ -97,12 +96,19 @@ class DynamicLifeStatePlugin(Star):
         return getattr(value, "system_prompt", None) or getattr(value, "prompt", "")
 
     def _is_gemini(self, origin: str) -> bool:
-        provider = self.context.get_using_provider(origin)
-        kind = getattr(provider, "provider_config", {}).get("type", "")
-        model = provider.get_model() if provider else ""
-        return any(
-            key in f"{kind} {model}".lower() for key in ("googlegenai", "gemini")
-        )
+        try:
+            provider = self.context.get_using_provider(origin)
+            config = getattr(provider, "provider_config", None)
+            if isinstance(config, dict):
+                kind = str(config.get("type", "")).lower()
+                if "googlegenai" in kind or "gemini" in kind:
+                    return True
+            get_model = getattr(provider, "get_model", None)
+            model = str(get_model()).lower() if callable(get_model) else ""
+            return "gemini" in model or "googlegenai" in model
+        except Exception as exc:
+            logger.debug(f"Life state provider detection unavailable: {exc}")
+            return False
 
     @filter.on_llm_request()
     async def on_llm_request(self, event: AstrMessageEvent, req: ProviderRequest):

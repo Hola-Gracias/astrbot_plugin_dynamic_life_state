@@ -120,3 +120,37 @@ def test_specific_entries_keep_original_precedence(tmp_path):
         "10:00-11:00",
         "第二项",
     ]
+
+
+@pytest.mark.parametrize(
+    "filename,damage",
+    [
+        ("life_state.json", {"date": DAY, "timeline": []}),
+        ("life_state.json", {"date": "invalid", "timeline": []}),
+        ("weather_overrides.json", {}),
+        ("weather_overrides.json", {"overrides": []}),
+        ("weather_overrides.json", {"overrides": {DAY: None}}),
+        ("weather_overrides.json", {"overrides": {DAY: ["incorrect"]}}),
+        ("weather_overrides.json", {"overrides": {"bad-date": []}}),
+    ],
+)
+async def test_restart_quarantines_damaged_v1_only(service, tmp_path, filename, damage):
+    previous = await service.generate()
+    await service.save_weather(
+        {"date": DAY, "weather": [s.to_dict() for s in previous.weather]}
+    )
+    path = tmp_path / filename
+    raw = json.dumps({"schema_version": 1, **damage})
+    path.write_text(raw, encoding="utf-8")
+    service.initialize()
+    (backup,) = tmp_path.glob("legacy_backup_*")
+    assert (backup / filename).read_text(encoding="utf-8") == raw
+    assert list(backup.iterdir()) == [backup / filename]
+    if filename == "life_state.json":
+        assert service.states.current() is None and not path.exists()
+        assert (await service.get_state({}))["weather_override"]
+    else:
+        assert service.states.current() == previous
+        assert read_json_object(path) == {"schema_version": 1, "overrides": {}}
+    service.initialize()
+    assert list(tmp_path.glob("legacy_backup_*")) == [backup]

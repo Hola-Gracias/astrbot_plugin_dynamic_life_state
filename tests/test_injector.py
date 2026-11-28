@@ -45,7 +45,13 @@ async def test_transport_projection_and_hot_scope(service):
     await service.generate()
     ctx = [{"role": "user", "content": "real"}]
     rich = await service.injection("umo", ctx, lambda: False)
-    assert rich.startswith("<life_state>\n# 通用部分") and "# 切片部分" in rich
+    guidance = "这是你当前的生活状态，可供参考；话题无关时无需主动提及。"
+    assert rich.startswith(f"<life_state>\n{guidance}\n# 通用部分")
+    assert "# 切片部分" in rich
+    assert guidance not in await service.tool("umo")
+    for command in ("show", "full"):
+        replies = [reply async for reply in service.command(command)]
+        assert guidance not in replies[-1] and "<life_state>" not in replies[-1]
     service.raw_config["injection_mode"] = "fake_tool_call"
     assert await service.injection("umo", ctx, lambda: False) is None
     assert ctx[-1]["content"] == rich

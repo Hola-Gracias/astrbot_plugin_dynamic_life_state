@@ -102,7 +102,7 @@ def _convert_state(raw: dict) -> LifeState:
 
 
 def run_startup_migration(
-    data_dir: Path, raw_config: Mapping, logger: Logger, *, clock: Clock = SystemClock()
+    data_dir: Path, raw_config: Mapping, logger: Logger, *, clock: Clock | None = None
 ) -> None:
     """Migrate recognized documents and quarantine unreadable or conflicting originals.
 
@@ -134,6 +134,7 @@ def run_startup_migration(
         try:
             raw = read_json_object(path)
             if raw.get("schema_version") == SCHEMA_VERSION:
+                LifeState.from_dict(raw)
                 continue
             if "schema_version" in raw and raw["schema_version"] != 0:
                 raise ValueError("未知版本。")
@@ -158,7 +159,7 @@ def run_startup_migration(
             changes[dest] = state.to_dict()
             if path != dest:
                 changes[path] = None
-        except (ValueError, TypeError, KeyError):
+        except (ValueError, TypeError, KeyError, OverflowError):
             unreadable.append(path)
     weather_path = data_dir / "weather_overrides.json"
     if weather_path.exists():
@@ -169,9 +170,21 @@ def run_startup_migration(
                     "schema_version": SCHEMA_VERSION,
                     "overrides": raw,
                 }
+            elif raw["schema_version"] == SCHEMA_VERSION:
+                overrides = raw.get("overrides")
+                if not isinstance(overrides, dict):
+                    raise ValueError("天气覆写必须是按日期索引的对象。")
+                for day, slots in overrides.items():
+                    iso_date(day)
+                    if not isinstance(slots, list) or any(
+                        not isinstance(slot, dict) for slot in slots
+                    ):
+                        raise ValueError(f"{day} 的天气时段格式无效。")
         except ValueError:
             unreadable.append(weather_path)
 
+    if clock is None:
+        clock = SystemClock()
     stamp = clock.now().astimezone(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
     backup = data_dir / f"legacy_backup_{stamp}"
     moved = []
@@ -199,9 +212,7 @@ def run_startup_migration(
                 directory.rmdir()
         raise
     if moved:
-        logger.warning(
-            f"Unrecognized or conflicting legacy files backed up to {backup}"
-        )
+        logger.warning(f"Invalid or conflicting life state files backed up to {backup}")
     template = raw_config.get("prompt_template")
     dest = data_dir / "legacy_prompt_template_backup.txt"
     if isinstance(template, str) and template.strip() and not dest.exists():

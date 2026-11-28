@@ -70,11 +70,16 @@ class PluginConfig:
             fields = [k for k, enabled in fields.items() if enabled is True]
         if not isinstance(fields, list):
             fields = list(CONTENT_FIELDS)
+        sessions = config.get("session_list")
+        try:
+            history_days = int(config.get("history_reference_days", 3))
+        except (TypeError, ValueError, OverflowError):
+            history_days = 3
         scope = config.get("injection_time_scope")
         return cls(
             config.get("session_list_mode", "whitelist"),
-            tuple(config.get("session_list") or []),
-            max(0, min(MAX_HISTORY_DAYS, int(config.get("history_reference_days", 3)))),
+            tuple(sessions) if isinstance(sessions, (list, tuple)) else (),
+            max(0, min(MAX_HISTORY_DAYS, history_days)),
             config.get("llm_provider_id", ""),
             config.get("persona_id", ""),
             config.get("injection_mode", "extra_user_content_parts"),

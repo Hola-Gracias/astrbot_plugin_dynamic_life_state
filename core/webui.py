@@ -35,19 +35,29 @@ class SchedulePageApi:
             self._routes.append((route, handler))
 
     def unregister(self):
-        registry = self.context.registered_web_apis
-        registry[:] = [
-            r for r in registry if not (isinstance(r, tuple) and r[:2] in self._routes)
-        ]
-        self._routes.clear()
+        try:
+            registry = getattr(self.context, "registered_web_apis", None)
+            if isinstance(registry, list):
+                registry[:] = [
+                    r
+                    for r in registry
+                    if not (isinstance(r, tuple) and r[:2] in self._routes)
+                ]
+        except Exception as exc:
+            logger.warning(f"Life state Web API cleanup failed: {exc}")
+        finally:
+            self._routes.clear()
 
     async def _dispatch(self, method, action):
         try:
-            data = (
-                dict(request.query.items()) if method == "GET" else await request.json()
-            )
-            if not isinstance(data, dict):
-                raise ValueError("请求内容必须是 JSON 对象。")
+            if method == "GET":
+                data = dict(request.query.items())
+            else:
+                # The bridge returns the supplied default on a decoding error.
+                invalid_body = {}
+                data = await request.json(default=invalid_body)
+                if data is invalid_body or not isinstance(data, dict):
+                    raise ValueError("请求内容必须是有效的 JSON 对象。")
             return json_response(await action(data))
         except ValueError as exc:
             return json_response({"status": "error", "message": str(exc)})

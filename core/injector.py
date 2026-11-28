@@ -57,10 +57,17 @@ def select_slice_window(
 def build_injection_text(
     state: LifeState, slices: list[Slice], when: datetime | None, fields: ContentScope
 ) -> str:
+    body = format_projection(state, slices, when, fields)
+    return f"<life_state>\n这是你当前的生活状态，可供参考；话题无关时无需主动提及。\n{body}\n</life_state>"
+
+
+def format_projection(
+    state: LifeState, slices: list[Slice], when: datetime | None, fields: ContentScope
+) -> str:
     day_time = state.date
     if when:
         day_time = f"{when:%Y-%m-%d %H:%M}（{natural_slot_for_minute(when.hour * 60 + when.minute)}）"
-    lines = ["<life_state>", "# 通用部分", f"日期时间：{day_time}"]
+    lines = ["# 通用部分", f"日期时间：{day_time}"]
     daily = {
         "season": ("季节", state.season),
         "holiday": ("节日", state.holiday),
@@ -96,7 +103,7 @@ def build_injection_text(
         for key, spec in OPTIONAL_TIMELINE_FIELDS.items():
             if key in fields and key in e.extra_fields:
                 lines.append(f"{spec['icon']} {spec['label']}：{e.extra_fields[key]}")
-    return "\n".join([*lines, "</life_state>"])
+    return "\n".join(lines)
 
 
 def build_fake_tool_call(text: str) -> list[dict]:

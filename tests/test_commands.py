@@ -24,6 +24,7 @@ def adapter(monkeypatch, service):
     class Star:
         def __init__(self, context):
             self.context = context
+            self.logger = logging.getLogger("host-plugin")
 
     class Part:
         def __init__(self, text):
@@ -86,6 +87,7 @@ def adapter(monkeypatch, service):
 
 async def test_real_scheduler_and_reload_cleanup(adapter):
     plugin, _, api = adapter
+    assert plugin.logger.name == "host-plugin" and plugin.scheduler is None
     await plugin.initialize()
     (job,) = plugin.scheduler.get_jobs()
     assert str(
@@ -114,6 +116,16 @@ async def test_bridge_success_validation_and_exception(adapter):
     assert invalid.status_code == 200 and invalid.body["status"] == "error"
     api.request.json.return_value = {"date": "invalid"}
     assert "日期" in (await endpoints["schedule/weather/reset"]()).body["message"]
+    await plugin.service.save_customization({"routine_skeleton": "保留的作息"})
+    api.request.json.side_effect = lambda *, default: default
+    invalid = await endpoints["customization/save"]()
+    assert invalid.status_code == 200 and invalid.body == {
+        "status": "error",
+        "message": "请求内容必须是有效的 JSON 对象。",
+    }
+    assert (await plugin.service.get_customization({}))[
+        "routine_skeleton"
+    ] == "保留的作息"
     api.request.json.side_effect = OSError("failed")
     assert (await endpoints["customization/save"]()).body["status"] == "error"
 
@@ -161,3 +173,54 @@ async def test_regen_preserves_old_state_and_history_lookup_is_read_only(adapter
     assert "不存在" in [r async for r in plugin.dls_full(event, "2026-11-22")][-1]
     assert "尚未生成" in await plugin.get_full_dynamic_life_state(event, "2026-11-22")
     assert plugin.service.ports.complete.await_count == calls
+
+
+@pytest.mark.parametrize(
+    "provider, temporary",
+    [
+        (SimpleNamespace(provider_config=None), False),
+        (SimpleNamespace(provider_config=None, get_model=lambda: "gemini-pro"), True),
+        (SimpleNamespace(provider_config={"type": "googlegenai"}), True),
+        (
+            SimpleNamespace(
+                get_model=Mock(side_effect=RuntimeError("metadata unavailable"))
+            ),
+            False,
+        ),
+        (None, False),
+    ],
+)
+async def test_incomplete_provider_still_injects(adapter, provider, temporary):
+    plugin, event, _ = adapter
+    await plugin.service.generate()
+    plugin.config["injection_mode"] = "fake_tool_call"
+    if provider is None:
+        plugin.context.get_using_provider.side_effect = RuntimeError("no provider")
+    else:
+        plugin.context.get_using_provider.return_value = provider
+    req = SimpleNamespace(contexts=[], extra_user_content_parts=[])
+    await plugin.on_llm_request(event, req)
+    if temporary:
+        assert req.extra_user_content_parts[0].temporary and not req.contexts
+    else:
+        assert req.contexts[-1]["content"].startswith("<life_state>")
+        assert not req.extra_user_content_parts
+
+
+async def test_terminate_tolerates_changed_host_registry(adapter):
+    plugin, _, api = adapter
+
+    class ReadOnlyRegistry(list):
+        def __setitem__(self, key, value):
+            raise RuntimeError("registry unavailable")
+
+    for context in (
+        SimpleNamespace(),
+        SimpleNamespace(registered_web_apis=()),
+        SimpleNamespace(registered_web_apis=ReadOnlyRegistry()),
+    ):
+        plugin.page_api = api.SchedulePageApi(plugin.context, plugin.service)
+        plugin.page_api.register()
+        plugin.page_api.context = context
+        await plugin.terminate()
+        assert plugin.page_api._routes == []

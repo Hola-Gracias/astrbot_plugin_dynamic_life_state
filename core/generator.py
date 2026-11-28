@@ -1,3 +1,4 @@
+import re
 from contextlib import contextmanager
 from datetime import date
 
@@ -79,14 +80,23 @@ class Generator:
                 if not isinstance(rows, list) or len(rows) < 3:
                     raise ValueError("timeline 至少需要 3 条时段。")
                 for row in rows:
+                    if not isinstance(row, dict):
+                        raise ValueError("时间线条目必须是对象。")
                     if (
-                        isinstance(row, dict)
-                        and "start" not in row
+                        "start" not in row
                         and "end" not in row
                         and isinstance(row.get("time"), str)
                     ):
-                        start, _, end = row["time"].partition("-")
-                        row.update(start=start.strip(), end=end.strip())
+                        bounds = re.split(r"[-–—~]", row["time"], maxsplit=1)
+                        if len(bounds) != 2:
+                            raise ValueError("time 须为 HH:MM-HH:MM 的具体区间。")
+                        row["start"], row["end"] = bounds
+                    for key in ("start", "end"):
+                        value = row.get(key)
+                        if isinstance(value, str) and re.fullmatch(
+                            r"[0-9]:[0-9]{2}", value.strip()
+                        ):
+                            row[key] = "0" + value.strip()
                 entries = parse_timeline(rows)
             except ValueError as exc:
                 if attempt == MAX_GENERATION_ATTEMPTS:

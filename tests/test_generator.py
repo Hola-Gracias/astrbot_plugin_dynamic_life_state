@@ -161,3 +161,33 @@ async def test_history_and_next_day_override_enter_real_generation(
     service.raw_config["history_reference_days"] = 0
     await service.generate(force=True)
     assert "历史摘要：\n无" in service.ports.complete.await_args.args[1]
+
+
+@pytest.mark.parametrize("separator", ["-", "–", "—", "~"])
+async def test_model_preamble_and_short_hours_without_retry(
+    service, day_payload, separator
+):
+    rows = day_payload["timeline"]
+    rows[0] = {"time": f" 6:00 {separator} 8:00 ", "schedule": "早餐", "outfit": "毛衣"}
+    rows[1]["start"] = "9:00"
+    service.ports.complete.return_value = "说明 {示例}，随后输出 {\n" + json.dumps(
+        day_payload
+    )
+    state = await service.generate()
+    assert service.ports.complete.await_count == 1
+    assert [(e.start, e.end) for e in state.timeline[:2]] == [
+        ("06:00", "08:00"),
+        ("09:00", "11:00"),
+    ]
+    assert state == service.states.current()
+
+
+@pytest.mark.parametrize("value", ["23:00~1:00", "8:99–9:00", "上午"])
+async def test_invalid_combined_time_still_needs_correction(
+    service, day_payload, value
+):
+    invalid = deepcopy(day_payload)
+    invalid["timeline"][0] = {"time": value, "schedule": "早餐", "outfit": "毛衣"}
+    service.ports.complete.side_effect = [json.dumps(invalid), json.dumps(day_payload)]
+    await service.generate()
+    assert service.ports.complete.await_count == 2

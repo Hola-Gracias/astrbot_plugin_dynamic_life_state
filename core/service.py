@@ -27,6 +27,7 @@ from .injector import (
     Slice,
     build_fake_tool_call,
     build_injection_text,
+    format_projection,
     remove_fake_tool_call_from_context,
     select_slice_window,
 )
@@ -264,7 +265,7 @@ class LifeStateService:
             else [Slice(e) for e in state.timeline]
         )
         return format_state_view(
-            build_injection_text(state, slices, now if today else None, fields),
+            format_projection(state, slices, now if today else None, fields),
             state.generated_at,
         )
 
@@ -321,7 +322,7 @@ class LifeStateService:
                 if arg:
                     now = now.replace(hour=minute // 60, minute=minute % 60)
             yield format_state_view(
-                build_injection_text(state, slices, now, frozenset(CONTENT_FIELDS)),
+                format_projection(state, slices, now, frozenset(CONTENT_FIELDS)),
                 state.generated_at,
             )
 

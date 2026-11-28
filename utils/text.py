@@ -3,13 +3,13 @@ import re
 
 
 def extract_first_json_object(text: str) -> dict:
-    start = text.find("{")
-    if start >= 0:
+    decoder = json.JSONDecoder()
+    for opening in re.finditer(r"\{", text):
         try:
-            data, _ = json.JSONDecoder().raw_decode(text[start:])
+            data, _ = decoder.raw_decode(text, opening.start())
             return data
         except ValueError:
-            pass
+            continue
     raise ValueError("未能从模型输出中解析出 JSON 对象。")
 
 

@@ -56,3 +56,31 @@ def test_config_content_scope(raw):
     assert PluginConfig.from_mapping(
         {"injection_content_fields": raw}
     ).injection_content_fields == {"outfit"}
+
+
+@pytest.mark.parametrize(
+    "value,expected", [("", 3), (None, 3), ("invalid", 3), ("5", 5), (-1, 0), (99, 7)]
+)
+def test_history_days_fallback_and_limits(value, expected):
+    assert (
+        PluginConfig.from_mapping(
+            {"history_reference_days": value}
+        ).history_reference_days
+        == expected
+    )
+
+
+@pytest.mark.parametrize(
+    "sessions,expected",
+    [
+        ("umo", ()),
+        ({"umo": True}, ()),
+        (False, ()),
+        (["umo"], ("umo",)),
+        (("umo",), ("umo",)),
+    ],
+)
+def test_session_list_accepts_only_lists_or_tuples(sessions, expected):
+    config = PluginConfig.from_mapping({"session_list": sessions})
+    assert config.session_list == expected
+    assert config.session_enabled("umo") == bool(expected)
