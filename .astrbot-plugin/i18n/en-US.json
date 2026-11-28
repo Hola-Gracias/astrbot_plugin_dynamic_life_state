@@ -1,8 +1,8 @@
 {
   "pages": {
     "schedule": {
-      "title": "Daily Schedule",
-      "description": "View and edit the generated daily life schedule"
+      "title": "Life State Management",
+      "description": "Manage schedules, weather, long-term plans, and generation preferences."
     }
   }
 }

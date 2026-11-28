@@ -1,20 +1,93 @@
 import calendar
 import datetime
-import json
 import random
 from dataclasses import dataclass
-from pathlib import Path
+from typing import Protocol, TypeVar
 
-from astrbot.api import logger
+from .time_slot import NATURAL_SLOT_RANGES, TimeInterval
 
-from .state import (
-    CHINA_TIMEZONE,
-    NATURAL_SLOT_NAMES,
-    NATURAL_SLOT_RANGES,
-    TimelineEntry,
-    WeatherSlot,
-    resolve_entry_intervals,
-)
+NATURAL_SLOT_NAMES = tuple(NATURAL_SLOT_RANGES)
+
+
+@dataclass(slots=True)
+class WeatherSlot:
+    """某个自然时段内的天气。
+
+    time 必须来自 NATURAL_SLOT_RANGES 的自然时段名称；天气由插件内置
+    季节模型生成，不依赖 LLM。
+    """
+
+    time: str
+    condition: str
+    temperature: int
+    precipitation: str = "无"
+    precipitation_probability: int = 0
+    wind: str = ""
+
+    @classmethod
+    def from_dict(cls, data: object) -> "WeatherSlot | None":
+        """从持久化数据或接口数据创建天气时段。
+
+        Args:
+            data: 原始天气时段映射。
+
+        Returns:
+            规范化后的天气时段；字段无效时返回 None。
+        """
+        if not isinstance(data, dict):
+            return None
+        time = data.get("time")
+        if not isinstance(time, str) or time.strip() not in NATURAL_SLOT_RANGES:
+            return None
+        condition = data.get("condition")
+        if not isinstance(condition, str) or not condition.strip():
+            return None
+        raw_temperature = data.get("temperature")
+        if isinstance(raw_temperature, bool):
+            return None
+        try:
+            temperature = int(raw_temperature)
+        except (TypeError, ValueError):
+            return None
+        if not -50 <= temperature <= 60:
+            return None
+        precipitation = data.get("precipitation", "无")
+        if not isinstance(precipitation, str):
+            precipitation = "无"
+        raw_probability = data.get("precipitation_probability", 0)
+        if isinstance(raw_probability, bool):
+            raw_probability = 0
+        try:
+            probability = int(raw_probability)
+        except (TypeError, ValueError):
+            probability = 0
+        wind = data.get("wind", "")
+        if not isinstance(wind, str):
+            wind = ""
+        return cls(
+            time=time.strip(),
+            condition=condition.strip()[:20],
+            temperature=temperature,
+            precipitation=precipitation.strip()[:20] or "无",
+            precipitation_probability=max(0, min(100, probability)),
+            wind=wind.strip()[:40],
+        )
+
+    def to_dict(self) -> dict:
+        """序列化为 JSON 兼容映射。
+
+        Returns:
+            扁平的天气时段映射。
+        """
+        return {
+            "time": self.time,
+            "condition": self.condition,
+            "temperature": self.temperature,
+            "precipitation": self.precipitation,
+            "precipitation_probability": self.precipitation_probability,
+            "wind": self.wind,
+        }
+
 
 CONDITION_ICONS: dict[str, str] = {
     "雷阵雨": "⛈️",
@@ -32,8 +105,7 @@ CONDITION_ICONS: dict[str, str] = {
     "阴": "☁️",
 }
 
-# 每月温度插值：月初最低/最高，月末最低/最高。用于模拟温带季风气候
-# 在一个自然月内的渐进变化，例如 11 月从偏凉逐渐转为寒冷。
+# Interpolate daily lows and highs between the beginning and end of each month.
 _MONTH_TEMPS: dict[int, tuple[int, int, int, int]] = {
     1: (-8, -6, 2, 4),
     2: (-5, -1, 5, 9),
@@ -412,11 +484,9 @@ def _assemble_day_weather(
     Returns:
         带季节、摘要和温度范围的完整天气。
     """
-    # 按自然时段顺序补齐缺失项，并去掉重复项。
+    # Fill missing slots from the deterministic forecast in natural-slot order.
     defaults = {slot.time: slot for slot in _default_weather_slots(target_date)}
     for item in slots:
-        if item is None:
-            continue
         defaults[item.time] = item
     ordered = [defaults[name] for name in NATURAL_SLOT_NAMES]
     low_actual = min(slot.temperature for slot in ordered)
@@ -438,22 +508,6 @@ def _assemble_day_weather(
     )
 
 
-def normalize_weather_slots(
-    target_date: datetime.date,
-    slots: list[WeatherSlot],
-) -> list[WeatherSlot]:
-    """按自然时段补齐、排序并规范化天气列表。
-
-    Args:
-        target_date: 目标自然日期。
-        slots: 用户提交或持久化的天气时段。
-
-    Returns:
-        固定 8 个、按自然时段排序的天气列表。
-    """
-    return _assemble_day_weather(target_date, slots).slots
-
-
 def generate_day_weather(
     target_date: datetime.date,
     override_slots: list[WeatherSlot] | None = None,
@@ -470,9 +524,7 @@ def generate_day_weather(
     Returns:
         一整天的逐时段天气。
     """
-    if override_slots:
-        return _assemble_day_weather(target_date, override_slots)
-    return _assemble_day_weather(target_date, _default_weather_slots(target_date))
+    return _assemble_day_weather(target_date, override_slots or [])
 
 
 def format_weather_detail(slot: WeatherSlot) -> str:
@@ -492,11 +544,6 @@ def format_weather_detail(slot: WeatherSlot) -> str:
     if slot.wind:
         parts.append(slot.wind)
     return "，".join(parts)
-
-
-def format_weather_short(slot: WeatherSlot) -> str:
-    """格式化用于标题和列表的简短天气。"""
-    return f"{condition_icon(slot.condition)} {slot.condition} {slot.temperature}℃"
 
 
 def format_weather_prompt(weather: DayWeather) -> str:
@@ -546,83 +593,32 @@ def format_season_prompt(weather: DayWeather) -> str:
     return "\n".join(lines)
 
 
-def format_weather_summary(weather: DayWeather) -> str:
-    """返回包含季节标签和天气概览的单行摘要。"""
-    return f"{weather.season.label}，{weather.summary}"
-
-
-def weather_for_entry(
-    weather: list[WeatherSlot],
-    entry: TimelineEntry,
+def weather_for_interval(
+    slots: list[WeatherSlot], interval: TimeInterval
 ) -> WeatherSlot | None:
-    """返回与时间线条目最匹配的天气时段。
-
-    自然时段优先精确匹配；具体时间区间按重叠分钟数选择覆盖最多的天气
-    时段。
-
-    Args:
-        weather: 全天天气时段。
-        entry: 时间线条目。
-
-    Returns:
-        匹配的天气时段；没有天气数据时返回 None。
-    """
-    if not weather:
+    by_name = {slot.time: slot for slot in slots}
+    names = [
+        name
+        for name, bounds in NATURAL_SLOT_RANGES.items()
+        if name in by_name and interval.overlap(*bounds)
+    ]
+    if not names:
         return None
-    exact = next((slot for slot in weather if slot.time == entry.time), None)
-    if exact is not None:
-        return exact
-
-    intervals = resolve_entry_intervals(entry)
-    if not intervals:
-        return None
-    best: WeatherSlot | None = None
-    best_overlap = 0
-    for slot in weather:
-        slot_range = NATURAL_SLOT_RANGES.get(slot.time)
-        if slot_range is None:
-            continue
-        overlap = sum(
-            max(
-                0, min(interval.end, slot_range[1]) - max(interval.start, slot_range[0])
-            )
-            for interval in intervals
-        )
-        if overlap > best_overlap:
-            best = slot
-            best_overlap = overlap
-    return best
+    return by_name[max(names, key=lambda n: interval.overlap(*NATURAL_SLOT_RANGES[n]))]
 
 
-def weather_at_minute(
-    weather: list[WeatherSlot],
-    minute: int,
-) -> WeatherSlot | None:
-    """返回覆盖指定分钟数的天气时段。
+class HasOutfit(Protocol):
+    @property
+    def outfit(self) -> str: ...
 
-    Args:
-        weather: 全天天气时段。
-        minute: 一天中的分钟数。
 
-    Returns:
-        匹配的天气时段；没有天气数据时返回 None。
-    """
-    if not weather:
-        return None
-    for slot in weather:
-        slot_range = NATURAL_SLOT_RANGES.get(slot.time)
-        if slot_range and slot_range[0] <= minute < slot_range[1]:
-            return slot
-    return min(
-        weather,
-        key=lambda slot: abs(NATURAL_SLOT_RANGES.get(slot.time, (minute,))[0] - minute),
-    )
+Entry = TypeVar("Entry", bound=HasOutfit)
 
 
 def find_outfit_conflicts(
-    entries: list[TimelineEntry],
+    entries: list[Entry],
     season: SeasonProfile,
-) -> list[tuple[TimelineEntry, str]]:
+) -> list[tuple[Entry, str]]:
     """查找与季节明显冲突的穿搭关键词。
 
     Args:
@@ -632,153 +628,10 @@ def find_outfit_conflicts(
     Returns:
         冲突条目和命中的关键词列表。
     """
-    conflicts: list[tuple[TimelineEntry, str]] = []
+    conflicts: list[tuple[Entry, str]] = []
     for entry in entries:
         for keyword in season.forbidden_keywords:
             if keyword in entry.outfit:
                 conflicts.append((entry, keyword))
                 break
     return conflicts
-
-
-def _today() -> datetime.date:
-    """返回北京时间的当前日期。"""
-    return datetime.datetime.now(CHINA_TIMEZONE).date()
-
-
-class WeatherOverrideStore:
-    """手动天气覆写存储。
-
-    以日期为键保存 8 个自然时段的天气。生成某天日程时会优先使用覆写
-    值，因此可以在今天提前修改明天的天气。
-    """
-
-    def __init__(self, path: Path) -> None:
-        self._path = Path(path)
-        self._data: dict[str, list[dict]] = {}
-        self.load()
-        if self._prune(_today()):
-            self.save()
-
-    @property
-    def path(self) -> Path:
-        """返回覆写文件路径。"""
-        return self._path
-
-    def get(self, date: str) -> DayWeather | None:
-        """读取指定日期的手动天气。
-
-        Args:
-            date: 目标日期，格式 YYYY-MM-DD。
-
-        Returns:
-            手动天气；没有覆写或数据无效时返回 None。
-        """
-        raw = self._data.get(date)
-        if not isinstance(raw, list):
-            return None
-        try:
-            parsed = datetime.date.fromisoformat(date)
-        except ValueError:
-            return None
-        slots = [
-            slot
-            for slot in (
-                WeatherSlot.from_dict(item) for item in raw if isinstance(item, dict)
-            )
-            if slot is not None
-        ]
-        if not slots:
-            return None
-        return generate_day_weather(parsed, slots)
-
-    def has(self, date: str) -> bool:
-        """返回指定日期是否已有手动天气覆写。"""
-        return bool(self._data.get(date))
-
-    def set(self, date: str, slots: list[WeatherSlot]) -> DayWeather:
-        """保存指定日期的手动天气。
-
-        Args:
-            date: 目标日期，格式 YYYY-MM-DD。
-            slots: 用户编辑后的天气时段。
-
-        Returns:
-            规范化后的完整天气。
-
-        Raises:
-            ValueError: 日期格式错误。
-            OSError: 文件写入失败。
-        """
-        parsed = datetime.date.fromisoformat(date)
-        normalized = normalize_weather_slots(parsed, slots)
-        previous = self._data
-        updated = dict(previous)
-        updated[date] = [slot.to_dict() for slot in normalized]
-        self._data = updated
-        self._prune(_today())
-        try:
-            self.save()
-        except Exception:
-            # 写盘失败时恢复旧内存值，避免生成器读到未成功保存的天气。
-            self._data = previous
-            raise
-        return generate_day_weather(parsed, normalized)
-
-    def remove(self, date: str) -> bool:
-        """删除指定日期的手动天气覆写。"""
-        if date not in self._data:
-            return False
-        previous = self._data
-        updated = dict(previous)
-        del updated[date]
-        self._data = updated
-        try:
-            self.save()
-        except Exception:
-            # 写盘失败时恢复旧内存值，保持内存与磁盘一致。
-            self._data = previous
-            raise
-        return True
-
-    def _prune(self, today: datetime.date) -> bool:
-        """删除今天之前的旧覆写，返回是否有变更。"""
-        cutoff = today.isoformat()
-        stale = [date for date in self._data if date < cutoff]
-        for date in stale:
-            del self._data[date]
-        return bool(stale)
-
-    def load(self) -> None:
-        """从磁盘加载手动天气覆写。"""
-        if not self._path.exists():
-            return
-        try:
-            raw = json.loads(self._path.read_text(encoding="utf-8"))
-        except Exception as exc:
-            logger.warning(
-                "[DynamicLifeState] Failed to load weather overrides "
-                f"from {self._path}: {exc}"
-            )
-            return
-        if not isinstance(raw, dict):
-            logger.warning(
-                "[DynamicLifeState] Weather overrides file is not a JSON object: "
-                f"{self._path}"
-            )
-            return
-        self._data = {
-            str(date): list(slots)
-            for date, slots in raw.items()
-            if isinstance(date, str) and isinstance(slots, list)
-        }
-
-    def save(self) -> None:
-        """原子写入手动天气覆写。"""
-        self._path.parent.mkdir(parents=True, exist_ok=True)
-        tmp_path = self._path.with_name(self._path.name + ".tmp")
-        tmp_path.write_text(
-            json.dumps(self._data, ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
-        tmp_path.replace(self._path)

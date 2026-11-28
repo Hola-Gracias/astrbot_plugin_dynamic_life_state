@@ -1,0 +1,230 @@
+from __future__ import annotations
+
+from collections.abc import Mapping
+from dataclasses import asdict, dataclass, field
+from typing import Protocol
+
+from ..utils.time_slot import Clock as Clock
+from ..utils.time_slot import TimeInterval, iso_date, sorted_disjoint
+from ..utils.weather import DayWeather as DayWeather
+from ..utils.weather import SeasonProfile as SeasonProfile
+from ..utils.weather import WeatherSlot
+
+SCHEMA_VERSION = 1
+MAX_HISTORY_DAYS = 7
+MAX_ACTIVE_PLANS = 5
+MAX_ARCHIVED_PLANS = 50
+LIMITS = {
+    "title": 50,
+    "detail": 300,
+    "customization": 2000,
+    "short_text": 200,
+    "long_text": 4000,
+}
+OPTIONAL_TIMELINE_FIELDS = {
+    "mood": {"label": "状态", "icon": "🙂"},
+    "location": {"label": "地点", "icon": "📍"},
+    "note": {"label": "备注", "icon": "🗒️"},
+}
+TIME_SCOPES = ("current", "prev_current", "current_next", "prev_current_next", "full")
+CONTENT_FIELDS = (
+    "season",
+    "holiday",
+    "long_term_plans",
+    "schedule_summary",
+    "style_summary",
+    "weather",
+    "outfit",
+    *OPTIONAL_TIMELINE_FIELDS,
+)
+ContentScope = frozenset[str]
+
+
+class RuntimePorts(Protocol):
+    async def complete(self, provider_id: str, prompt: str, session_id: str) -> str: ...
+    async def persona(self, persona_id: str) -> str: ...
+
+
+class Logger(Protocol):
+    def warning(self, message: str) -> None: ...
+    def error(self, message: str) -> None: ...
+    def debug(self, message: str) -> None: ...
+
+
+@dataclass(frozen=True)
+class PluginConfig:
+    session_list_mode: str
+    session_list: tuple[str, ...]
+    history_reference_days: int
+    llm_provider_id: str
+    persona_id: str
+    injection_mode: str
+    injection_time_scope: str
+    injection_content_fields: ContentScope
+    debug_mode: bool
+
+    @classmethod
+    def from_mapping(cls, config: Mapping) -> PluginConfig:
+        fields = config.get("injection_content_fields", list(CONTENT_FIELDS))
+        if isinstance(fields, dict):
+            fields = [k for k, enabled in fields.items() if enabled is True]
+        if not isinstance(fields, list):
+            fields = list(CONTENT_FIELDS)
+        scope = config.get("injection_time_scope")
+        return cls(
+            config.get("session_list_mode", "whitelist"),
+            tuple(config.get("session_list") or []),
+            max(0, min(MAX_HISTORY_DAYS, int(config.get("history_reference_days", 3)))),
+            config.get("llm_provider_id", ""),
+            config.get("persona_id", ""),
+            config.get("injection_mode", "extra_user_content_parts"),
+            scope if scope in TIME_SCOPES else "current",
+            frozenset(k for k in CONTENT_FIELDS if k in fields),
+            bool(config.get("debug_mode")),
+        )
+
+    def session_enabled(self, origin: str) -> bool:
+        if self.session_list_mode == "none":
+            return True
+        if self.session_list_mode == "blacklist":
+            return origin not in self.session_list
+        return origin in self.session_list
+
+
+@dataclass(slots=True)
+class TimelineEntry:
+    start: str
+    end: str
+    schedule: str
+    outfit: str
+    extra_fields: dict[str, str] = field(default_factory=dict)
+
+    @property
+    def interval(self) -> TimeInterval:
+        return TimeInterval.parse(self.start, self.end)
+
+    @classmethod
+    def from_dict(cls, data: dict) -> TimelineEntry:
+        if not isinstance(data, dict):
+            raise ValueError("时间线条目必须是对象。")
+        values = []
+        for key in ("start", "end", "schedule", "outfit"):
+            value = data.get(key)
+            if not isinstance(value, str) or not value.strip():
+                raise ValueError(f"时间线缺少非空字符串 {key}。")
+            values.append(value.strip())
+        TimeInterval.parse(*values[:2])
+        return cls(*values, data)
+
+    def __post_init__(self):
+        self.extra_fields = {
+            key: value.strip()
+            for key in OPTIONAL_TIMELINE_FIELDS
+            if isinstance(value := self.extra_fields.get(key), str) and value.strip()
+        }
+
+    def to_dict(self) -> dict:
+        return {
+            "start": self.start,
+            "end": self.end,
+            "schedule": self.schedule,
+            "outfit": self.outfit,
+            **self.extra_fields,
+        }
+
+
+def parse_timeline(rows: list) -> list[TimelineEntry]:
+    if not isinstance(rows, list) or not rows:
+        raise ValueError("时间线至少需要一个时段。")
+    return sorted_disjoint(TimelineEntry.from_dict(item) for item in rows)
+
+
+@dataclass(slots=True)
+class PlanSnapshot:
+    id: str
+    title: str
+    detail: str
+    start_date: str
+    end_date: str
+
+
+@dataclass(slots=True)
+class Plan(PlanSnapshot):
+    enabled: bool
+    status: str
+    created_at: str
+    updated_at: str
+
+    def effective(self, day: str) -> bool:
+        return (
+            self.enabled
+            and self.status == "active"
+            and self.start_date <= day
+            and (not self.end_date or day <= self.end_date)
+        )
+
+    def snapshot(self) -> PlanSnapshot:
+        return PlanSnapshot(
+            self.id, self.title, self.detail, self.start_date, self.end_date
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class HistorySummary:
+    """Derived input for future generations, independent of the persisted LLM schema."""
+
+    date: str
+    schedule: str
+    style: str
+    activities: tuple[str, ...]
+
+
+@dataclass(slots=True)
+class LifeState:
+    date: str
+    timeline: list[TimelineEntry]
+    holiday: str = "无"
+    season: str = ""
+    schedule_summary: str = ""
+    style_summary: str = ""
+    weather_summary: str = ""
+    weather: list[WeatherSlot] = field(default_factory=list)
+    active_plans: list[PlanSnapshot] = field(default_factory=list)
+    generated_at: str = ""
+
+    @classmethod
+    def from_dict(cls, data: dict) -> LifeState:
+        iso_date(data.get("date"))
+        if data.get("schema_version") != SCHEMA_VERSION:
+            raise ValueError("生活状态文件版本不受支持。")
+        return cls(
+            date=data["date"],
+            timeline=parse_timeline(data.get("timeline")),
+            holiday=data.get("holiday") or "无",
+            season=data.get("season", ""),
+            schedule_summary=data.get("schedule_summary", ""),
+            style_summary=data.get("style_summary", ""),
+            weather_summary=data.get("weather_summary", ""),
+            weather=[
+                slot
+                for raw in data.get("weather", [])
+                if (slot := WeatherSlot.from_dict(raw))
+            ],
+            active_plans=[PlanSnapshot(**p) for p in data.get("active_plans", [])],
+            generated_at=data.get("generated_at", ""),
+        )
+
+    def to_dict(self) -> dict:
+        return {
+            "schema_version": SCHEMA_VERSION,
+            "date": self.date,
+            "holiday": self.holiday,
+            "season": self.season,
+            "schedule_summary": self.schedule_summary,
+            "style_summary": self.style_summary,
+            "weather_summary": self.weather_summary,
+            "weather": [s.to_dict() for s in self.weather],
+            "active_plans": [asdict(p) for p in self.active_plans],
+            "timeline": [e.to_dict() for e in self.timeline],
+            "generated_at": self.generated_at,
+        }
