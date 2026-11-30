@@ -55,16 +55,14 @@ for f in pages/schedule/*.js; do node --check "$f"; done
 
 ## 4. 文档与发版规范
 
-文档按 AstrBot 的实际用户触点分工，写作时保持面向普通用户，少堆内部类名与实现黑话。
-
-### CHANGELOG.md（面向 AstrBot 插件管理「更新弹窗」）
+### CHANGELOG.md
 - 目标是让老用户更新插件时**第一眼看清本次改动与升级注意事项**，旧版本可按需展开查看。
 - 以**版本**为单位描述相对于上一个版本的变更，而非相对于上一次提交。
 - 遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.0.0/) 格式：使用 `### Added` / `### Changed` / `### Removed` / `### Fixed` / `### Migration` 等分类。
 - 最新版本写在最开头（`## [x.y.z] - YYYY-MM-DD`），日期以 CHANGELOG 最新更改日期为准；历史版本全部折叠在 `<details><summary>📋 历史更新日志</summary> ... </details>` 中。
 - 保留**完整**版本历史，不删除旧版本记录；文件末尾保留格式说明行。
 
-### README.md（面向 AstrBot 插件市场「下载详情页」）
+### README.md
 - **修改须经用户确认接受后再更新，严禁在实现功能的同时自行改动 `README.md`。**
 - 面向终端用户说明功能效果、安装启用、配置与管理页用法，少写工程与内部存储细节。
 - 版本变化说明仅保留**最新一个**版本，更早的移除，并引导至 `CHANGELOG.md` 查看完整历史。

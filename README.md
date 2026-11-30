@@ -4,7 +4,9 @@
 
 [![AstrBot](https://img.shields.io/badge/AstrBot-%3E%3D4.24-27a7d8)](https://github.com/AstrBotDevs/AstrBot) [![Release](https://img.shields.io/github/v/release/Hola-Gracias/astrbot_plugin_dynamic_life_state?color=27a7d8&label=Version)](https://github.com/Hola-Gracias/astrbot_plugin_dynamic_life_state/releases/latest) [![Python](https://img.shields.io/badge/Python-3.10%2B-blue)](https://www.python.org/) [![License: AGPL-3.0](https://img.shields.io/badge/License-AGPL--3.0-green)](LICENSE)
 
-为非工作场景下的 AstrBot Bot 生成每日拟人化生活时间线，并在对话时按需注入当前时段状态，不污染聊天记录。
+![Visitor Count](https://count.getloli.com/@hola-gracias-dynamic-life-state?theme=minecraft&padding=7&offset=0&align=top&scale=1&pixelated=1&darkmode=auto)
+
+为非工作场景下的 AstrBot Bot 生成每日拟人化生活时间线，并在对话时按需注入当前时段状态。
 
 </div>
 
@@ -14,7 +16,7 @@
 - **长期规划与作息定制**：支持添加带有效期的长期规划（如备考、旅行）以及日常作息与风格偏好，让跨日日程自然连贯。
 - **按需给 Bot 看**：可自由配置每次对话让 Bot 看到哪些时段（当前、前后时段或全天）和哪些字段（天气、穿搭、地点、状态、备注等），默认以临时上下文注入，不写入对话历史。
 - **独立管理页**：在插件详情页的 **「生活状态管理」** 中随时查看 Bot 视角与完整日程、手动编辑当天安排、预设今天/明天天气、维护长期规划与生成定制。
-- **按需查询全天与历史**：内置 LLM 工具，仅在聊天中明确问到全天安排或过往几天的状态时自动查询。
+- **按需查询全天与历史**：内置 LLM 工具，可在聊天中明确问到全天安排或过往几天的状态时自动查询。
 
 ## 📦 安装与启用
 
@@ -77,5 +79,6 @@
 
 ## 🔗 致谢与许可证
 
-- 基于 [AstrBot](https://github.com/AstrBotDevs/AstrBot)，灵感来自 [AstrBot Life Scheduler](https://github.com/muyouzhi6/astrbot_plugin_life_scheduler)。
-- 本项目基于 [AGPL-3.0](LICENSE) 许可证开源。
+- 基于 [AstrBot](https://github.com/AstrBotDevs/AstrBot)
+- 灵感来自 [AstrBot Life Scheduler](https://github.com/muyouzhi6/astrbot_plugin_life_scheduler)
+- 本项目基于 [AGPL-3.0](LICENSE) 许可证开源
