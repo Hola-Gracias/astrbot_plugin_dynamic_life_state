@@ -1,161 +1,172 @@
 <!doctype html>
-<html lang="zh-CN" data-theme="light">
+<html lang="zh-CN">
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <meta name="color-scheme" content="light dark" />
-    <meta name="description" content="查看并手动修改动态生活状态插件生成的每日日程。" />
-    <title>每日日程</title>
-    <link rel="stylesheet" href="./style.css" />
+    <title>生活状态管理</title>
+    <link rel="stylesheet" href="style.css" />
   </head>
   <body>
     <div class="page">
-      <header class="hero">
-        <div class="hero__text">
-          <p class="eyebrow">DYNAMIC LIFE STATE</p>
-          <h1>每日日程</h1>
-          <p class="subtitle">
-            查看并手动修改 Bot 每天生成的生活状态。保存后，后续对话会立即使用修改后的日程进行注入。
-          </p>
+      <aside class="sidebar">
+        <div class="brand">
+          <span class="brand__mark" aria-hidden="true">🌤️</span>
+          <p class="brand__title">动态生活状态工作台</p>
         </div>
-        <div class="hero__actions">
-          <button id="refreshBtn" class="btn btn--ghost" type="button">刷新</button>
+
+        <nav class="side-nav" id="sideNav" aria-label="工作区">
+          <button class="side-nav__item is-active" type="button" data-section="schedule" aria-current="page">
+            <span class="side-nav__icon" aria-hidden="true">🗓️</span>
+            <span class="side-nav__label">日程状态</span>
+          </button>
+          <button class="side-nav__item" type="button" data-section="custom">
+            <span class="side-nav__icon" aria-hidden="true">🧩</span>
+            <span class="side-nav__label">生成定制</span>
+          </button>
+        </nav>
+
+        <div class="sidebar__foot">
+          <p class="meta">今天</p>
+          <p class="sidebar__today" id="sideToday">—</p>
+          <p class="meta" id="sideMeta">读取中…</p>
         </div>
-      </header>
+      </aside>
 
-      <section class="toolbar" aria-label="日期与状态">
-        <div class="date-picker">
-          <button id="prevBtn" class="icon-btn" type="button" aria-label="前一天">‹</button>
-          <input id="dateInput" type="date" aria-label="选择日期" />
-          <button id="nextBtn" class="icon-btn" type="button" aria-label="后一天">›</button>
-          <button id="todayBtn" class="btn btn--ghost" type="button">今天</button>
-        </div>
-        <div id="statusPill" class="pill pill--muted">加载中…</div>
-      </section>
+      <main class="main">
+        <header class="hero">
+          <div class="hero__text">
+            <h1 id="heroTitle">日程状态</h1>
+          </div>
+          <div class="hero__actions">
+            <button class="btn btn--ghost" type="button" id="refreshBtn">刷新</button>
+          </div>
+        </header>
 
-      <div id="availableBar" class="chips" aria-label="已有日程的日期"></div>
-
-      <div id="globalError" class="alert alert--error" role="alert" hidden></div>
-      <div id="readonlyNotice" class="alert alert--info" hidden></div>
-
-      <main id="main">
-        <section id="loadingState" class="panel empty">
-          <div class="spinner" aria-hidden="true"></div>
-          <p>正在读取日程…</p>
-        </section>
-
-        <section id="emptyState" class="panel empty" hidden>
-          <div class="empty__mark" aria-hidden="true">🗓️</div>
-          <h2 id="emptyTitle">这一天还没有日程</h2>
-          <p id="emptyDesc"></p>
-        </section>
-
-        <section id="weatherPanel" class="panel weather-panel" hidden>
-          <div class="panel__head">
-            <div>
-              <p class="eyebrow">WEATHER</p>
-              <h2 id="weatherTitle">今日天气</h2>
+        <section id="scheduleSection" aria-label="日程状态">
+          <div class="controlbar" id="controlbar">
+            <div class="segmented" id="modeSwitch" role="group" aria-label="视角">
+              <button class="segmented__item is-active" type="button" data-mode="default" aria-pressed="true">当前</button>
+              <button class="segmented__item" type="button" data-mode="full" aria-pressed="false">全量</button>
             </div>
-            <div class="weather-meta">
-              <span id="seasonBadge" class="season-badge"></span>
-              <span id="weatherSummary" class="meta"></span>
-              <button id="resetWeatherBtn" class="btn btn--ghost" type="button" hidden>恢复自动</button>
-              <button id="saveWeatherBtn" class="btn btn--primary" type="button" disabled>保存天气</button>
+
+            <div class="segmented" id="tabSwitch" role="group" aria-label="内容">
+              <button class="segmented__item is-active" type="button" data-tab="schedule" aria-pressed="true">日程</button>
+              <button class="segmented__item" type="button" data-tab="plans" aria-pressed="false">规划</button>
+              <button class="segmented__item" type="button" data-tab="weather" aria-pressed="false">天气</button>
+            </div>
+
+            <div class="controlbar__spacer"></div>
+
+            <div class="date-cluster">
+              <button class="icon-btn" type="button" id="prevBtn" title="前一天" aria-label="前一天">‹</button>
+              <div class="date-field">
+                <button class="date-btn" type="button" id="dateBtn" aria-haspopup="dialog" aria-expanded="false">
+                  <span id="dateLabel">—</span>
+                  <span class="date-btn__icon" aria-hidden="true">
+                    <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+                      <rect x="3.5" y="5" width="17" height="15.5" rx="2.5" />
+                      <path d="M8 3.5v3M16 3.5v3M3.5 10h17" />
+                    </svg>
+                  </span>
+                </button>
+                <div class="calendar" id="calendar" role="dialog" aria-label="选择日期" hidden>
+                  <div class="cal__head">
+                    <button class="icon-btn icon-btn--sm" type="button" data-cal="prev" aria-label="上个月">‹</button>
+                    <span class="cal__title" id="calTitle">—</span>
+                    <button class="icon-btn icon-btn--sm" type="button" data-cal="next" aria-label="下个月">›</button>
+                  </div>
+                  <div class="cal__weekdays" aria-hidden="true">
+                    <span>一</span><span>二</span><span>三</span><span>四</span><span>五</span><span>六</span><span>日</span>
+                  </div>
+                  <div class="cal__grid" id="calGrid"></div>
+                  <div class="cal__legend">
+                    <span>有日程</span>
+                    <span><i class="dot dot--ring"></i>今天</span>
+                    <span><i class="dot dot--muted"></i>无记录</span>
+                  </div>
+                </div>
+              </div>
+              <button class="icon-btn" type="button" id="nextBtn" title="后一天" aria-label="后一天">›</button>
+              <button class="btn btn--ghost btn--sm" type="button" id="todayBtn">今天</button>
+
+              <div class="edit-actions" id="editIdle">
+                <button class="btn btn--primary btn--sm" type="button" id="editBtn">编辑</button>
+              </div>
+              <div class="edit-actions" id="editActive" hidden>
+                <button class="btn btn--primary btn--sm" type="button" id="saveBtn">保存</button>
+                <button class="btn btn--ghost btn--sm" type="button" id="cancelBtn">取消</button>
+              </div>
+              <button class="btn btn--ghost btn--sm" type="button" id="resetAutoBtn" hidden>恢复自动</button>
             </div>
           </div>
-          <div class="weather-table-wrap">
-            <table class="weather-table">
-              <thead>
-                <tr>
-                  <th>时段</th>
-                  <th>天气</th>
-                  <th>气温(℃)</th>
-                  <th>降水</th>
-                  <th>概率(%)</th>
-                  <th>风力</th>
-                </tr>
-              </thead>
-              <tbody id="weatherRows"></tbody>
-            </table>
+
+          <div class="status-line" id="statusLine" hidden>
+            <span class="pill pill--warn" id="dirtyPill" hidden>有未保存修改</span>
           </div>
-          <p id="weatherNote" class="hint"></p>
-          <datalist id="conditionOptions"></datalist>
-          <datalist id="precipitationOptions"></datalist>
+
+          <div class="alert alert--error" id="globalError" hidden></div>
+
+          <div class="loading" id="loadingState" hidden>
+            <span class="spinner" aria-hidden="true"></span>
+            <span>正在读取…</span>
+          </div>
+
+          <section class="tab-panel" id="schedulePanel" aria-label="日程"></section>
+          <section class="tab-panel" id="plansPanel" aria-label="规划" hidden></section>
+          <section class="tab-panel" id="weatherPanel" aria-label="天气" hidden></section>
         </section>
 
-
-        <section id="editor" hidden>
-          <section class="panel summary-panel">
+        <section id="customSection" aria-label="生成定制" hidden>
+          <form class="panel panel--pad custom-form" id="customForm">
             <div class="panel__head">
               <div>
-                <p class="eyebrow">OVERVIEW</p>
-                <h2>当天概况</h2>
+                <h2>让每天的生成更贴近你的习惯</h2>
               </div>
-              <div id="generatedMeta" class="meta"></div>
+              <span class="pill pill--muted" id="customSavedPill">读取中…</span>
             </div>
+
+            <p class="hint">留空表示不额外约束。</p>
+
             <div class="form-grid">
               <label class="field field--small">
-                <span>节日</span>
-                <input id="holidayInput" type="text" maxlength="200" placeholder="无" />
+                <span>作息与固定安排</span>
+                <textarea id="routineInput" name="routine_skeleton" rows="8" placeholder="例如：工作日 7:30 起床，23:30 前睡觉；周三晚上固定健身。"></textarea>
+                <small class="meta" id="routineCount">0 / 2000</small>
               </label>
-              <label class="field">
-                <span>今日概况</span>
-                <textarea id="summaryInput" rows="3" maxlength="4000" placeholder="当天整体日程的简短描述"></textarea>
-              </label>
-              <label class="field">
-                <span>今日氛围 / 穿搭风格</span>
-                <textarea id="styleInput" rows="3" maxlength="4000" placeholder="当天整体穿搭或氛围的简短描述"></textarea>
+              <label class="field field--small">
+                <span>风格偏好</span>
+                <textarea id="stylePreferencesInput" name="style_preferences" rows="8" placeholder="例如：说话简洁，喜欢科幻与独立音乐；不主动提及身体不适。"></textarea>
+                <small class="meta" id="styleCount">0 / 2000</small>
               </label>
             </div>
-          </section>
 
-
-          <section class="panel timeline-panel">
-            <div class="panel__head">
-              <div>
-                <p class="eyebrow">TIMELINE</p>
-                <h2>时间线</h2>
-              </div>
-              <div class="panel__actions">
-                <span id="entryCount" class="meta"></span>
-                <button id="addBtn" class="btn btn--primary" type="button">＋ 添加时段</button>
-              </div>
+            <div class="panel__actions custom-form__actions">
+              <button class="btn btn--ghost" type="button" id="resetCustomBtn">还原</button>
+              <button class="btn btn--primary" type="submit" id="saveCustomBtn" disabled>保存定制</button>
             </div>
-            <p class="hint">
-              时间支持自然时段（凌晨、早上、上午、中午、下午、傍晚、晚上、深夜）或具体区间（如 08:00-09:00）。
-            </p>
-            <div id="timeline" class="timeline"></div>
-            <datalist id="slotOptions"></datalist>
-          </section>
+          </form>
         </section>
       </main>
-
-      <footer id="saveBar" class="savebar" hidden>
-        <div class="savebar__status">
-          <span id="dirtyDot" class="dot" aria-hidden="true"></span>
-          <span id="dirtyText">尚未修改</span>
-        </div>
-        <div class="savebar__actions">
-          <button id="resetBtn" class="btn btn--ghost" type="button">重置</button>
-          <button id="saveBtn" class="btn btn--primary" type="button">保存日程</button>
-        </div>
-      </footer>
     </div>
 
-    <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+    <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
 
-    <div id="confirmDialog" class="modal" hidden>
-      <div class="modal__backdrop" data-confirm="cancel"></div>
-      <div class="modal__card" role="dialog" aria-modal="true" aria-labelledby="confirmTitle">
-        <h3 id="confirmTitle">确认操作</h3>
+    <div class="modal" id="confirmDialog" role="dialog" aria-modal="true" aria-labelledby="confirmTitle" hidden>
+      <div class="modal__backdrop" data-modal="backdrop"></div>
+      <div class="modal__card">
+        <h3 id="confirmTitle">请确认</h3>
         <p id="confirmMessage"></p>
         <div class="modal__actions">
-          <button id="confirmCancel" class="btn btn--ghost" type="button">取消</button>
-          <button id="confirmOk" class="btn btn--primary" type="button">确定</button>
+          <button class="btn btn--ghost" type="button" id="confirmCancel">取消</button>
+          <button class="btn btn--primary" type="button" id="confirmOk">确定</button>
         </div>
       </div>
     </div>
 
-    <script type="module" src="./app.js"></script>
+    <script src="core.js"></script>
+    <script src="schedule.js"></script>
+    <script src="weather.js"></script>
+    <script src="plans.js"></script>
+    <script src="app.js"></script>
   </body>
 </html>

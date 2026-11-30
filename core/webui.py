@@ -18,6 +18,7 @@ class SchedulePageApi:
         routes = [
             ("GET", "schedule/meta", self.service.meta),
             ("GET", "schedule/state", self.service.get_state),
+            ("GET", "schedule/bot_view", self.service.get_bot_view),
             ("POST", "schedule/save", self.service.save_schedule),
             ("POST", "schedule/weather/save", self.service.save_weather),
             ("POST", "schedule/weather/reset", self.service.reset_weather),

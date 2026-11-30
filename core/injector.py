@@ -8,7 +8,14 @@ from ..utils.time_slot import (
     natural_slot_for_minute,
 )
 from ..utils.weather import condition_icon, format_weather_detail, weather_for_interval
-from .models import OPTIONAL_TIMELINE_FIELDS, ContentScope, LifeState, TimelineEntry
+from .models import (
+    CONTENT_FIELDS,
+    OPTIONAL_TIMELINE_FIELDS,
+    ContentScope,
+    LifeState,
+    PluginConfig,
+    TimelineEntry,
+)
 
 FAKE_TOOL_CALL_ID_PREFIX = "fake_dynamic_life_state_"
 
@@ -17,6 +24,7 @@ FAKE_TOOL_CALL_ID_PREFIX = "fake_dynamic_life_state_"
 class Slice:
     entry: TimelineEntry
     is_current: bool = False
+    is_idle: bool = False
 
 
 def select_slice_window(
@@ -35,7 +43,8 @@ def select_slice_window(
     entries = list(timeline)
     minute = clock_text(current_minute)
     index = next((i for i, e in enumerate(entries) if e.end > minute), len(entries))
-    if index == len(entries) or entries[index].start > minute:
+    in_gap = index == len(entries) or entries[index].start > minute
+    if in_gap:
         prev = entries[index - 1] if index else None
         end = entries[index].start if index < len(entries) else "24:00"
         entries.insert(
@@ -44,7 +53,10 @@ def select_slice_window(
                 prev.end if prev else "00:00", end, "空闲", prev.outfit if prev else ""
             ),
         )
-    slices = [Slice(entry, i == index) for i, entry in enumerate(entries)]
+    slices = [
+        Slice(entry, i == index, in_gap and i == index)
+        for i, entry in enumerate(entries)
+    ]
     if scope == "full":
         return slices
     return slices[
@@ -57,17 +69,27 @@ def select_slice_window(
 def build_injection_text(
     state: LifeState, slices: list[Slice], when: datetime | None, fields: ContentScope
 ) -> str:
-    body = format_projection(state, slices, when, fields)
-    return f"<life_state>\n这是你当前的生活状态，可供参考；话题无关时无需主动提及。\n{body}\n</life_state>"
+    body = format_projection(state, slices, when, fields, injection=True)
+    return f"<life_state>\n这是你当前的生活状态，可供参考；话题无关时无需主动提及。\n\n{body}\n</life_state>"
 
 
 def format_projection(
-    state: LifeState, slices: list[Slice], when: datetime | None, fields: ContentScope
+    state: LifeState,
+    slices: list[Slice],
+    when: datetime | None,
+    fields: ContentScope,
+    *,
+    injection: bool = False,
 ) -> str:
-    day_time = state.date
+    local_time = ""
     if when:
-        day_time = f"{when:%Y-%m-%d %H:%M}（{natural_slot_for_minute(when.hour * 60 + when.minute)}）"
-    lines = ["# 通用部分", f"日期时间：{day_time}"]
+        slot_name = natural_slot_for_minute(when.hour * 60 + when.minute)
+        local_time = f"{when:%H:%M}（{slot_name}）"
+    if injection:
+        lines = [f"日期：{state.date}"]
+    else:
+        day_time = f"{state.date} {local_time}" if when else state.date
+        lines = ["# 通用部分", f"日期时间：{day_time}"]
     daily = {
         "season": ("季节", state.season),
         "holiday": ("节日", state.holiday),
@@ -84,13 +106,17 @@ def format_projection(
             for p in state.active_plans
         )
         lines.append(f"长期规划：{plans or '无'}")
-    lines.append("# 切片部分")
+    lines.extend(["", "# 当前状态"] if injection else ["# 切片部分"])
     for part in slices:
         e = part.entry
         interval = e.interval
-        lines.append(
-            f"{'当前 · ' if part.is_current else ''}{e.start}-{e.end}（{natural_slot_for_interval(interval)}）"
-        )
+        if injection and part.is_current and when:
+            lines.append(f"时间：{local_time}")
+        else:
+            prefix = "当前 · " if part.is_current else ""
+            lines.append(
+                f"{prefix}{e.start}-{e.end}（{natural_slot_for_interval(interval)}）"
+            )
         lines.append("日程：" + e.schedule)
         if "weather" in fields and (
             slot := weather_for_interval(state.weather, interval)
@@ -102,8 +128,69 @@ def format_projection(
             lines.append("穿搭：" + (e.outfit or "无"))
         for key, spec in OPTIONAL_TIMELINE_FIELDS.items():
             if key in fields and key in e.extra_fields:
-                lines.append(f"{spec['icon']} {spec['label']}：{e.extra_fields[key]}")
+                prefix = "" if injection else f"{spec['icon']} "
+                lines.append(f"{prefix}{spec['label']}：{e.extra_fields[key]}")
     return "\n".join(lines)
+
+
+def build_bot_view(
+    state: LifeState | None, now: datetime | None, config: PluginConfig
+) -> dict:
+    """Preview the configured injection for the management page.
+
+    Args:
+        state: Snapshot for the requested date, if available.
+        now: Shanghai time for live injection, or None for a historical tool query.
+        config: Effective plugin configuration.
+
+    Returns:
+        The window, visible fields, chronological slices and injection text.
+    """
+    scope = config.injection_time_scope if now else "full"
+    fields = config.injection_content_fields
+    view = {
+        "time_scope": scope,
+        "content_fields": [key for key in CONTENT_FIELDS if key in fields],
+        "slices": [],
+        "preview_text": "",
+    }
+    if state is None:
+        return view
+    if now:
+        minute = now.hour * 60 + now.minute
+        slices = select_slice_window(state.timeline, minute, scope)
+    else:
+        slices = [Slice(entry) for entry in state.timeline]
+    for part in slices:
+        entry = part.entry
+        interval = entry.interval
+        row = {
+            "start": entry.start,
+            "end": entry.end,
+            "schedule": entry.schedule,
+            "is_current": part.is_current,
+            "natural_slot": natural_slot_for_interval(interval),
+            "is_idle": part.is_idle,
+        }
+        if now:
+            if part.is_current:
+                row["role"] = "current"
+            else:
+                row["role"] = "prev" if interval.end <= minute else "next"
+        if "outfit" in fields:
+            row["outfit"] = entry.outfit
+        row.update({k: v for k, v in entry.extra_fields.items() if k in fields})
+        if "weather" in fields and (
+            slot := weather_for_interval(state.weather, interval)
+        ):
+            row["weather"] = {**slot.to_dict(), "icon": condition_icon(slot.condition)}
+        view["slices"].append(row)
+    view["preview_text"] = (
+        build_injection_text(state, slices, now, fields)
+        if now
+        else format_projection(state, slices, None, fields)
+    )
+    return view
 
 
 def build_fake_tool_call(text: str) -> list[dict]:

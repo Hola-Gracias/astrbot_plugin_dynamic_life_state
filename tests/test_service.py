@@ -97,14 +97,16 @@ async def test_weather_sync_edit_and_reset(service):
     view = await service.get_state({})
     manual = view["weather"]
     manual[0]["temperature"] = -40
-    await service.save_weather({"date": old.date, "weather": manual})
+    saved = await service.save_weather({"date": old.date, "weather": manual})
+    assert saved["message"] and saved["weather"][0]["temperature"] == -40
     changed = service.states.current()
     assert (
         changed.weather[0].temperature == -40
         and changed.generated_at == old.generated_at
         and changed.timeline == old.timeline
     )
-    await service.reset_weather({"date": old.date})
+    reset = await service.reset_weather({"date": old.date})
+    assert reset["message"] and not reset["weather_override"]
     assert service.states.current() == old
     tomorrow = await service.save_weather({"date": "2026-11-28", "weather": manual})
     assert (
@@ -163,9 +165,11 @@ async def test_manual_timeline_validation_and_preservation(service, day_payload)
         await service.save_schedule(
             {**day_payload, "timeline": day_payload["timeline"] * 2}
         )
-    await service.save_schedule(
+    saved = await service.save_schedule(
         {**day_payload, "timeline": day_payload["timeline"][:1]}
     )
+    assert saved["state"] == (await service.get_state({}))["state"]
+    assert saved["state"]["timeline"][0]["weather"]["time"] == "早上"
     updated = service.states.current()
     assert (
         updated.generated_at == old.generated_at
@@ -196,3 +200,163 @@ async def test_close_cancels_cold_start(service):
     await service.close()
     assert service._background.cancelled() and service.states.current() is None
     await service.save_customization({"routine_skeleton": "作息"})
+
+
+async def test_bot_view_empty_before_generation(service):
+    service.raw_config.update(injection_time_scope="full", injection_content_fields=[])
+    result = await service.get_state({})
+    assert result["bot_view"] == {
+        "time_scope": "full",
+        "content_fields": [],
+        "slices": [],
+        "preview_text": "",
+    }
+    assert service._background is None
+    service.ports.complete.assert_not_awaited()
+
+
+async def test_bot_view_uses_live_injection_projection(service):
+    await service.generate()
+    service.clock.now.return_value = service.clock.now.return_value.replace(
+        hour=8, minute=30
+    )
+    service.raw_config.update(
+        injection_time_scope="prev_current_next", injection_content_fields=["mood"]
+    )
+    view = (await service.get_state({}))["bot_view"]
+    assert view["time_scope"] == "prev_current_next" and view["content_fields"] == [
+        "mood"
+    ]
+    assert [(s["role"], s["is_current"], s["schedule"]) for s in view["slices"]] == [
+        ("prev", False, "早餐"),
+        ("current", True, "空闲"),
+        ("next", False, "实验"),
+    ]
+    assert view["slices"][1] == {
+        "role": "current",
+        "is_current": True,
+        "is_idle": True,
+        "natural_slot": "早上",
+        "start": "08:00",
+        "end": "09:00",
+        "schedule": "空闲",
+    }
+    assert view["slices"][0]["mood"] == "专注"
+    assert all(
+        "weather" not in s and "outfit" not in s and "location" not in s
+        for s in view["slices"]
+    )
+    assert view["preview_text"] == await service.injection("umo", [], lambda: False)
+    service.raw_config.update(
+        injection_time_scope="full",
+        injection_content_fields={"weather": True, "outfit": True},
+    )
+    view = (await service.get_state({}))["bot_view"]
+    assert [s["role"] for s in view["slices"]] == ["prev", "current", "next", "next"]
+    assert (
+        view["slices"][1]["outfit"] == "针织衫"
+        and view["slices"][1]["weather"]["time"] == "早上"
+    )
+    assert view["preview_text"] == await service.injection("umo", [], lambda: False)
+    service.ports.complete.assert_awaited_once()
+
+
+async def test_bot_view_is_scoped_to_today(service):
+    await service.generate()
+    today = (await service.get_state({}))["bot_view"]
+    empty = {**today, "slices": [], "preview_text": ""}
+    assert today["slices"]
+    for date in ("2026-11-26", "2026-11-28"):
+        assert (await service.get_state({"date": date}))["bot_view"] == empty
+    service.clock.now.return_value += timedelta(days=1)
+    assert (await service.get_state({}))["bot_view"] == empty
+    service.ports.complete.assert_awaited_once()
+
+
+async def test_dedicated_bot_view_today_and_history(service, day_payload):
+    state = await service.generate()
+    await service.save_plan({"title": "复习", "start_date": state.date})
+    service.raw_config.update(
+        injection_time_scope="prev_current",
+        injection_content_fields=["weather", "holiday", "location", "long_term_plans"],
+    )
+    today = await service.get_bot_view({})
+    assert today["date"] == today["today"] == state.date
+    assert today["is_today"] and today["has_state"]
+    assert (today["current_time"], today["current_natural_slot"]) == ("09:20", "上午")
+    assert today["time_scope"] == "prev_current"
+    assert set(today["content_fields"]) == {
+        "holiday",
+        "weather",
+        "location",
+        "long_term_plans",
+    }
+    assert today["daily"] == {
+        "holiday": state.holiday,
+        "weather_summary": state.weather_summary,
+    }
+    assert len(today["weather"]) == 8 and today["active_plans"][0]["title"] == "复习"
+    assert [
+        (s["natural_slot"], s["is_current"], s["is_idle"]) for s in today["slices"]
+    ] == [("早上", False, False), ("上午", True, False)]
+    assert all(
+        "outfit" not in s and s["location"] == "实验室" and s["weather"]["icon"]
+        for s in today["slices"]
+    )
+    assert today["preview_text"] == await service.injection("umo", [], lambda: False)
+    assert today["slices"] == (await service.get_state({}))["bot_view"]["slices"]
+    service.clock.now.return_value += timedelta(days=1)
+    service.ports.complete.return_value = json.dumps(
+        {**day_payload, "date": "2026-11-28"}
+    )
+    await service.generate()
+    await service.delete_plan({"id": today["active_plans"][0]["id"]})
+    service.raw_config["injection_content_fields"] = ["long_term_plans", "mood"]
+    history = await service.get_bot_view({"date": state.date})
+    assert history["date"] == state.date and history["today"] == "2026-11-28"
+    assert (
+        history["has_state"]
+        and not history["is_today"]
+        and history["time_scope"] == "full"
+    )
+    assert history["current_time"] == history["current_natural_slot"] == ""
+    assert history["daily"] == {} and history["weather"] == []
+    assert history["active_plans"] == today["active_plans"]
+    assert [s["schedule"] for s in history["slices"]] == ["早餐", "实验", "记录"]
+    for s in history["slices"]:
+        assert not s["is_idle"] and not s["is_current"] and s["mood"] == "专注"
+        assert {"weather", "location", "outfit"}.isdisjoint(s)
+    assert history["preview_text"] == await service.tool("umo", state.date)
+    service.raw_config["injection_content_fields"] = []
+    hidden = await service.get_bot_view({"date": state.date})
+    assert hidden["active_plans"] == [] and "复习" not in hidden["preview_text"]
+
+
+@pytest.mark.parametrize("date", ["2026-11-26", "2026-11-27", "2026-11-28"])
+async def test_dedicated_bot_view_absent_snapshot_is_read_only(service, date):
+    before = {p: p.stat().st_mtime_ns for p in service.directory.rglob("*")}
+    result = await service.get_bot_view({"date": date})
+    assert set(result) == {
+        "date",
+        "today",
+        "is_today",
+        "has_state",
+        "current_time",
+        "current_natural_slot",
+        "time_scope",
+        "content_fields",
+        "daily",
+        "slices",
+        "weather",
+        "active_plans",
+        "preview_text",
+    }
+    assert (
+        not result["has_state"]
+        and result["daily"] == {}
+        and result["preview_text"] == ""
+    )
+    assert result["slices"] == result["weather"] == result["active_plans"] == []
+    assert before == {p: p.stat().st_mtime_ns for p in service.directory.rglob("*")}
+    assert service._background is None
+    service.ports.complete.assert_not_awaited()

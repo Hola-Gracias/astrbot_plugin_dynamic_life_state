@@ -93,7 +93,7 @@ async def test_real_scheduler_and_reload_cleanup(adapter):
     assert str(
         job.trigger.timezone
     ) == "Asia/Shanghai" and "hour='0', minute='0'" in str(job.trigger)
-    assert len(plugin.context.registered_web_apis) == 11
+    assert len(plugin.context.registered_web_apis) == 12
     other = api.SchedulePageApi(plugin.context, plugin.service)
     other.register()
     await plugin.terminate()
@@ -111,6 +111,19 @@ async def test_bridge_success_validation_and_exception(adapter):
         r[0].split("/", 2)[2]: r[1] for r in plugin.context.registered_web_apis
     }
     assert "optional_fields" in (await endpoints["schedule/meta"]()).body
+    route, handler, methods, _ = next(
+        r for r in plugin.context.registered_web_apis if r[3] == "schedule/bot_view"
+    )
+    assert route == "/astrbot_plugin_dynamic_life_state/schedule/bot_view"
+    assert methods == ["GET"]
+    api.request.query["date"] = "2026-11-26"
+    response = await handler()
+    assert response.status_code == 200 and response.body["date"] == "2026-11-26"
+    assert not response.body["has_state"]
+    api.request.query["date"] = "invalid"
+    response = await handler()
+    assert response.status_code == 200 and response.body["status"] == "error"
+    api.request.query.clear()
     api.request.json.return_value = []
     invalid = await endpoints["plans/save"]()
     assert invalid.status_code == 200 and invalid.body["status"] == "error"

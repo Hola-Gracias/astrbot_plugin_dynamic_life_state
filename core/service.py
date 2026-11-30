@@ -12,6 +12,7 @@ from ..utils.time_slot import (
     NATURAL_SLOT_RANGES,
     clock_text,
     iso_date,
+    natural_slot_for_minute,
     parse_clock_time,
 )
 from ..utils.weather import (
@@ -25,6 +26,7 @@ from .formatter import format_state_view
 from .generator import Generator
 from .injector import (
     Slice,
+    build_bot_view,
     build_fake_tool_call,
     build_injection_text,
     format_projection,
@@ -354,69 +356,141 @@ class LifeStateService:
             },
         }
 
-    async def get_state(self, data: dict) -> dict:
+    async def get_bot_view(self, data: dict) -> dict:
+        """Read the bot-visible snapshot without starting generation or settling stores.
+
+        Args:
+            data: Bridge query with an optional ISO date, defaulting to today.
+
+        Returns:
+            Live injection for today or the full, field-filtered historical tool view.
+        """
         async with self._state_lock:
             now = self.clock.now()
-            today = now.date().isoformat()
-            tomorrow = (now.date() + timedelta(days=1)).isoformat()
-            day = iso_date(data.get("date") or today)
-            target = day.isoformat()
-            if target > tomorrow:
+            today = now.date()
+            day = iso_date(data.get("date") or today.isoformat())
+            if day > today + timedelta(days=1):
                 raise ValueError("最多只能查看到明天。")
-            state = self.states.get(target)
-            overrides = self.overrides.load(today)
-            manual = target in overrides
-            source = "none"
-            slots, summary, season = [], "", ""
-            if manual or (target >= today and not (state and state.weather)):
-                weather = self._weather(day, overrides)
-                slots, summary, season = (
-                    weather.slots,
-                    weather.summary,
-                    weather.season.label,
+            target = day.isoformat()
+            is_today = day == today
+            if is_today:
+                state = self.states.current()
+                if state and state.date != target:
+                    state = None
+            else:
+                state = self.states.get(target) if day < today else None
+
+            config = PluginConfig.from_mapping(self.raw_config)
+            fields = config.injection_content_fields
+            view = build_bot_view(state, None if day < today else now, config)
+            if state and day < today:
+                view["preview_text"] = format_state_view(
+                    view["preview_text"], state.generated_at
                 )
-                source = "override" if manual else "generated"
-            elif state:
-                slots, summary, season = (
-                    state.weather,
-                    state.weather_summary,
-                    state.season,
-                )
-                source = "state"
-            payload = state.to_dict() if state else None
-            if payload:
-                for entry, row in zip(state.timeline, payload["timeline"]):
-                    if slot := weather_for_interval(slots, entry.interval):
-                        row["weather"] = {
-                            **slot.to_dict(),
-                            "icon": condition_icon(slot.condition),
-                        }
-            plans = payload["active_plans"] if payload else []
-            if not state and target >= today:
-                active, _ = self._settled_plans(now)
-                plans = [asdict(p) for p in self.plans.effective(active, target)]
+            daily = {}
+            if state:
+                for key in ("season", "holiday", "schedule_summary", "style_summary"):
+                    if key in fields:
+                        daily[key] = getattr(state, key)
+                if "weather" in fields:
+                    daily["weather_summary"] = state.weather_summary
             return {
+                **view,
                 "date": target,
-                "today": today,
-                "tomorrow": tomorrow,
-                "is_today": target == today,
-                "is_tomorrow": target == tomorrow,
-                "is_history": target < today,
-                "editable": target == today
-                and state is not None
-                and not self._generation_lock.locked(),
-                "weather_editable": target >= today
-                and not self._generation_lock.locked(),
-                "generating": self._generation_lock.locked(),
-                "available_dates": self.states.available_dates(),
-                "state": payload,
-                "active_plans": plans,
-                "weather": [s.to_dict() for s in slots],
-                "weather_summary": summary,
-                "season": season,
-                "weather_source": source,
-                "weather_override": manual,
+                "today": today.isoformat(),
+                "is_today": is_today,
+                "has_state": state is not None,
+                "current_time": now.strftime("%H:%M") if is_today else "",
+                "current_natural_slot": natural_slot_for_minute(
+                    now.hour * 60 + now.minute
+                )
+                if is_today
+                else "",
+                "daily": daily,
+                "weather": [slot.to_dict() for slot in state.weather]
+                if state and "weather" in fields
+                else [],
+                "active_plans": [asdict(plan) for plan in state.active_plans]
+                if state and "long_term_plans" in fields
+                else [],
             }
+
+    async def get_state(self, data: dict) -> dict:
+        async with self._state_lock:
+            return self._schedule_state(data.get("date"), self.clock.now())
+
+    def _schedule_state(self, requested_date: str | None, now: datetime) -> dict:
+        today = now.date().isoformat()
+        tomorrow = (now.date() + timedelta(days=1)).isoformat()
+        day = iso_date(requested_date or today)
+        target = day.isoformat()
+        if target > tomorrow:
+            raise ValueError("最多只能查看到明天。")
+        state = self.states.get(target)
+        overrides = self.overrides.load(today)
+        manual = target in overrides
+        source = "none"
+        slots, summary, season = [], "", ""
+        if manual or (target >= today and not (state and state.weather)):
+            weather = self._weather(day, overrides)
+            slots, summary, season = (
+                weather.slots,
+                weather.summary,
+                weather.season.label,
+            )
+            source = "override" if manual else "generated"
+        elif state:
+            slots, summary, season = (
+                state.weather,
+                state.weather_summary,
+                state.season,
+            )
+            source = "state"
+        payload = self._state_with_weather(state, slots) if state else None
+        plans = payload["active_plans"] if payload else []
+        if not state and target >= today:
+            active, _ = self._settled_plans(now)
+            plans = [asdict(p) for p in self.plans.effective(active, target)]
+        current = self.states.current()
+        return {
+            "bot_view": build_bot_view(
+                current
+                if target == today and current and current.date == today
+                else None,
+                now,
+                PluginConfig.from_mapping(self.raw_config),
+            ),
+            "date": target,
+            "today": today,
+            "tomorrow": tomorrow,
+            "is_today": target == today,
+            "is_tomorrow": target == tomorrow,
+            "is_history": target < today,
+            "editable": target == today
+            and state is not None
+            and not self._generation_lock.locked(),
+            "weather_editable": target >= today and not self._generation_lock.locked(),
+            "generating": self._generation_lock.locked(),
+            "available_dates": self.states.available_dates(),
+            "state": payload,
+            "active_plans": plans,
+            "weather": [s.to_dict() for s in slots],
+            "weather_summary": summary,
+            "season": season,
+            "weather_source": source,
+            "weather_override": manual,
+        }
+
+    @staticmethod
+    def _state_with_weather(state: LifeState, slots: list[WeatherSlot]) -> dict:
+        payload = state.to_dict()
+        for entry, row in zip(state.timeline, payload["timeline"]):
+            if slot := weather_for_interval(slots, entry.interval):
+                row["weather"] = {
+                    **slot.to_dict(),
+                    "icon": condition_icon(slot.condition),
+                }
+        return payload
 
     async def save_schedule(self, data: dict) -> dict:
         async with self._write() as now:
@@ -446,10 +520,15 @@ class LifeStateService:
                     data.get("style_summary"), LIMITS["long_text"]
                 ),
             )
+            slots = (
+                updated.weather
+                or self._weather(now.date(), self.overrides.load(today)).slots
+            )
+            payload = self._state_with_weather(updated, slots)
             self.states.commit(updated)
             return {
                 "date": today,
-                "state": updated.to_dict(),
+                "state": payload,
                 "message": "日程已保存。",
             }
 
@@ -490,7 +569,9 @@ class LifeStateService:
                     season=weather.season.label,
                 )
             self.states.commit(update, changes)
-        return await self.get_state({"date": target})
+            result = self._schedule_state(target, now)
+            result["message"] = "天气已恢复为自动生成。" if reset else "天气已保存。"
+            return result
 
     async def list_plans(self, data: dict) -> dict:
         async with self._state_lock:
