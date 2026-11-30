@@ -4,8 +4,6 @@
 
 [![AstrBot](https://img.shields.io/badge/AstrBot-%3E%3D4.24-27a7d8)](https://github.com/AstrBotDevs/AstrBot) [![Release](https://img.shields.io/github/v/release/Hola-Gracias/astrbot_plugin_dynamic_life_state?color=27a7d8&label=Version)](https://github.com/Hola-Gracias/astrbot_plugin_dynamic_life_state/releases/latest) [![Python](https://img.shields.io/badge/Python-3.10%2B-blue)](https://www.python.org/) [![License: AGPL-3.0](https://img.shields.io/badge/License-AGPL--3.0-green)](LICENSE)
 
-![Visitor Count](https://count.getloli.com/@hola-gracias-dynamic-life-state?theme=minecraft&padding=7&offset=0&align=top&scale=1&pixelated=1&darkmode=auto)
-
 为非工作场景下的 AstrBot Bot 生成每日拟人化生活时间线，并在对话时按需注入当前时段状态。
 
 </div>
