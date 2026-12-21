@@ -4,14 +4,19 @@ from ..utils.time_slot import iso_date
 from ..utils.weather import format_season_prompt, format_weather_prompt
 from .models import (
     OPTIONAL_TIMELINE_FIELDS,
+    DailyState,
     DayWeather,
     HistorySummary,
-    LifeState,
     PlanSnapshot,
 )
 
+WEATHER_SUMMARY_INSTRUCTIONS = (
+    "仅根据以上三小时预报简短总结全天天气、最低与最高气温及代表性风向和风力，"
+    "写成一行，如“晴，-3~7℃，南风 2级”。示例只用于说明格式，缺少的数据直接省略。"
+)
 
-def summarize_history(state: LifeState) -> HistorySummary:
+
+def summarize_history(state: DailyState) -> HistorySummary:
     """Derive continuity from the existing daily summaries and concrete activities.
 
     Args:
@@ -22,9 +27,9 @@ def summarize_history(state: LifeState) -> HistorySummary:
     """
     return HistorySummary(
         state.date,
-        state.schedule_summary,
-        state.style_summary,
-        tuple(f"{e.start}-{e.end} {e.schedule}" for e in state.timeline),
+        state.schedule.schedule_summary,
+        state.schedule.style_summary,
+        tuple(f"{e.start}-{e.end} {e.schedule}" for e in state.schedule.timeline),
     )
 
 
@@ -35,7 +40,7 @@ def build_prompt(
     plans: list[PlanSnapshot],
     persona: str,
     customization: dict,
-    history: list[LifeState],
+    history: list[DailyState],
     extra: str,
 ) -> str:
     plan_lines = []
@@ -46,13 +51,13 @@ def build_prompt(
             else "长期有效"
         )
         plan_lines.append(f"{p.title}（{p.start_date} 起，{duration}）：{p.detail}")
-    blocks = [
-        f"日期：{day.isoformat()}\n节日：{holiday}",
-        format_season_prompt(weather),
-        format_weather_prompt(weather),
-        "生效长期规划：\n" + ("\n".join(plan_lines) or "无"),
-        "人设：\n" + (persona or "无"),
-    ]
+    blocks = [f"日期：{day.isoformat()}\n节日：{holiday}"]
+    outfit_rule = "穿搭须符合人设与日程。"
+    if weather.slots:
+        blocks.extend([format_season_prompt(weather), format_weather_prompt(weather)])
+        outfit_rule = "日程须呼应各时段天气，穿搭须符合实际气温。"
+    blocks.append("生效长期规划：\n" + ("\n".join(plan_lines) or "无"))
+    blocks.append("人设：\n" + (persona or "无"))
     for key, label in (
         ("routine_skeleton", "基础作息骨架"),
         ("style_preferences", "风格与额外习惯要求"),
@@ -74,5 +79,7 @@ def build_prompt(
 只输出单个 JSON 对象。顶层包含 date（严格等于 "{day}"）、schedule_summary、style_summary、timeline。
 timeline 至少 3 条，按时间升序，尽量覆盖全天。每项包含 start、end、schedule、outfit，均为非空字符串。
 start/end 使用 HH:MM，00:00 <= start < end <= 24:00，24:00 仅作结束时间。时段不可跨天或重叠。
-按需附加 {fields}，与 schedule 同级。日程须呼应天气，穿搭须符合季节与气温。""")
+按需附加 {fields}，与 schedule 同级。{outfit_rule}""")
+    if weather.is_forecast:
+        blocks.append("顶层还必须包含 weather_summary。" + WEATHER_SUMMARY_INSTRUCTIONS)
     return "\n\n".join(blocks)

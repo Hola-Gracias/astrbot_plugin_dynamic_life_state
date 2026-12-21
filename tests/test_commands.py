@@ -1,239 +1,166 @@
 import importlib
 import logging
 import sys
-from types import ModuleType, SimpleNamespace
+from datetime import datetime
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
 
 
 @pytest.fixture
-def adapter(monkeypatch, service):
-    """Load the adapter against the minimal host interface in an isolated module map."""
+def host(monkeypatch, tmp_path):
+    """Expose only the AstrBot 4.30 interfaces used at the plugin boundary."""
 
     def decorator(*args, **kwargs):
-        return lambda f: f
+        return lambda fn: fn
 
-    def group(*args):
-        def decorate(fn):
+    def group(name):
+        def register(fn):
             fn.command = decorator
             return fn
 
-        return decorate
+        return register
 
     class Star:
         def __init__(self, context):
             self.context = context
-            self.logger = logging.getLogger("host-plugin")
 
-    class Part:
+    class TextPart:
         def __init__(self, text):
             self.text = text
+            self._no_save = False
 
         def mark_as_temp(self):
-            self.temporary = True
+            self._no_save = True
             return self
 
-    name = "astrbot_plugin_dynamic_life_state"
+    def json_response(data, *, status_code=200):
+        return SimpleNamespace(status_code=status_code, body=data)
+
+    request = SimpleNamespace(query={}, json=AsyncMock())
+    filters = SimpleNamespace(
+        command_group=group,
+        on_llm_request=decorator,
+        llm_tool=decorator,
+        permission_type=decorator,
+        PermissionType=SimpleNamespace(ADMIN="admin"),
+    )
     modules = {
-        "astrbot.api": {"logger": logging.getLogger("test")},
-        "astrbot.api.all": {"Context": object, "Star": Star},
-        "astrbot.api.event": {
-            "AstrMessageEvent": object,
-            "filter": SimpleNamespace(
-                on_llm_request=decorator,
-                llm_tool=decorator,
-                command_group=group,
-                permission_type=decorator,
-                PermissionType=SimpleNamespace(ADMIN="admin"),
-            ),
-        },
-        "astrbot.api.web": {
-            "json_response": lambda data: SimpleNamespace(status_code=200, body=data),
-            "request": SimpleNamespace(json=AsyncMock(), query={}),
-        },
-        "astrbot.core.agent.message": {"TextPart": Part},
-        "astrbot.core.config.astrbot_config": {"AstrBotConfig": dict},
-        "astrbot.core.provider.entities": {"ProviderRequest": object},
-        "astrbot.core.star.star_tools": {
-            "StarTools": SimpleNamespace(
-                get_data_dir=Mock(return_value=service.directory)
-            )
-        },
-    }
-    for path, attrs in modules.items():
-        mod = ModuleType(path)
-        mod.__dict__.update(attrs)
-        monkeypatch.setitem(sys.modules, path, mod)
-    for path in (name + ".main", name + ".core.webui"):
-        monkeypatch.delitem(sys.modules, path, raising=False)
-    main = importlib.import_module(name + ".main")
-    API = importlib.import_module(name + ".core.webui")
-    context = Mock()
-    context.registered_web_apis = []
-    context.register_web_api.side_effect = lambda *args: (
-        context.registered_web_apis.append(args)
-    )
-    plugin = main.DynamicLifeStatePlugin(context, service.raw_config)
-    main.StarTools.get_data_dir.assert_not_called()
-    plugin.service = service
-    event = SimpleNamespace(
-        unified_msg_origin="umo", message_str="/dls regen 晚餐 在家", plain_result=str
-    )
-    yield plugin, event, API
-    sys.modules.pop(name + ".main", None)
-    sys.modules.pop(name + ".core.webui", None)
-
-
-async def test_real_scheduler_and_reload_cleanup(adapter):
-    plugin, _, api = adapter
-    assert plugin.logger.name == "host-plugin" and plugin.scheduler is None
-    await plugin.initialize()
-    (job,) = plugin.scheduler.get_jobs()
-    assert str(
-        job.trigger.timezone
-    ) == "Asia/Shanghai" and "hour='0', minute='0'" in str(job.trigger)
-    assert len(plugin.context.registered_web_apis) == 12
-    other = api.SchedulePageApi(plugin.context, plugin.service)
-    other.register()
-    await plugin.terminate()
-    assert not plugin.scheduler.running
-    assert [(r[0], r[1]) for r in plugin.context.registered_web_apis] == other._routes
-    other.unregister()
-    assert not plugin.context.registered_web_apis
-
-
-async def test_bridge_success_validation_and_exception(adapter):
-    plugin, _, api = adapter
-    routes = api.SchedulePageApi(plugin.context, plugin.service)
-    routes.register()
-    endpoints = {
-        r[0].split("/", 2)[2]: r[1] for r in plugin.context.registered_web_apis
-    }
-    assert "optional_fields" in (await endpoints["schedule/meta"]()).body
-    route, handler, methods, _ = next(
-        r for r in plugin.context.registered_web_apis if r[3] == "schedule/bot_view"
-    )
-    assert route == "/astrbot_plugin_dynamic_life_state/schedule/bot_view"
-    assert methods == ["GET"]
-    api.request.query["date"] = "2026-11-26"
-    response = await handler()
-    assert response.status_code == 200 and response.body["date"] == "2026-11-26"
-    assert not response.body["has_state"]
-    api.request.query["date"] = "invalid"
-    response = await handler()
-    assert response.status_code == 200 and response.body["status"] == "error"
-    api.request.query.clear()
-    api.request.json.return_value = []
-    invalid = await endpoints["plans/save"]()
-    assert invalid.status_code == 200 and invalid.body["status"] == "error"
-    api.request.json.return_value = {"date": "invalid"}
-    assert "日期" in (await endpoints["schedule/weather/reset"]()).body["message"]
-    await plugin.service.save_customization({"routine_skeleton": "保留的作息"})
-    api.request.json.side_effect = lambda *, default: default
-    invalid = await endpoints["customization/save"]()
-    assert invalid.status_code == 200 and invalid.body == {
-        "status": "error",
-        "message": "请求内容必须是有效的 JSON 对象。",
-    }
-    assert (await plugin.service.get_customization({}))[
-        "routine_skeleton"
-    ] == "保留的作息"
-    api.request.json.side_effect = OSError("failed")
-    assert (await endpoints["customization/save"]()).body["status"] == "error"
-
-
-async def test_commands_tool_and_hook(adapter):
-    plugin, event, _ = adapter
-    req = SimpleNamespace(contexts=[], extra_user_content_parts=[])
-    msgs = [r async for r in plugin.dls_regen(event)]
-    assert "晚餐 在家" in msgs[0] and "重新生成完成" in msgs[-1]
-    assert "晚餐 在家" in plugin.service.ports.complete.await_args.args[1]
-    assert "实验" in [r async for r in plugin.dls_show(event, "上午")][-1]
-    assert "时间格式" in [r async for r in plugin.dls_show(event, "不支持")][-1]
-    assert "日期" in [r async for r in plugin.dls_full(event, "2026-02-30")][-1]
-    await plugin.on_llm_request(event, req)
-    assert req.extra_user_content_parts[0].temporary
-    assert "穿搭" in await plugin.get_full_dynamic_life_state(event)
-    plugin.service = None
-    await plugin.on_llm_request(event, req)
-    assert len(req.extra_user_content_parts) == 1
-    assert "失败" in await plugin.get_full_dynamic_life_state(event)
-    assert "失败" in [r async for r in plugin.dls_full(event)][0]
-
-
-async def test_gemini_adapter(adapter):
-    plugin, event, _ = adapter
-    await plugin.service.generate()
-    plugin.config["injection_mode"] = "fake_tool_call"
-    provider = SimpleNamespace(
-        provider_config={"type": "googlegenai_chat_completion"},
-        get_model=lambda: "custom",
-    )
-    plugin.context.get_using_provider.return_value = provider
-    req = SimpleNamespace(contexts=[], extra_user_content_parts=[])
-    await plugin.on_llm_request(event, req)
-    assert req.extra_user_content_parts[0].temporary and not req.contexts
-
-
-async def test_regen_preserves_old_state_and_history_lookup_is_read_only(adapter):
-    plugin, event, _ = adapter
-    old = await plugin.service.generate()
-    plugin.service.ports.complete.return_value = "broken"
-    msgs = [reply async for reply in plugin.dls_regen(event)]
-    assert "已保留原状态" in msgs[-1] and plugin.service.states.current() == old
-    calls = plugin.service.ports.complete.await_count
-    assert "不存在" in [r async for r in plugin.dls_full(event, "2026-11-22")][-1]
-    assert "尚未生成" in await plugin.get_full_dynamic_life_state(event, "2026-11-22")
-    assert plugin.service.ports.complete.await_count == calls
-
-
-@pytest.mark.parametrize(
-    "provider, temporary",
-    [
-        (SimpleNamespace(provider_config=None), False),
-        (SimpleNamespace(provider_config=None, get_model=lambda: "gemini-pro"), True),
-        (SimpleNamespace(provider_config={"type": "googlegenai"}), True),
-        (
-            SimpleNamespace(
-                get_model=Mock(side_effect=RuntimeError("metadata unavailable"))
-            ),
-            False,
+        "astrbot.api": dict(logger=logging.getLogger("host")),
+        "astrbot.api.all": dict(Star=Star, Context=object),
+        "astrbot.api.event": dict(AstrMessageEvent=object, filter=filters),
+        "astrbot.api.web": dict(json_response=json_response, request=request),
+        "astrbot.core.agent.message": dict(TextPart=TextPart),
+        "astrbot.core.config.astrbot_config": dict(AstrBotConfig=dict),
+        "astrbot.core.provider.entities": dict(ProviderRequest=object),
+        "astrbot.core.star.star_tools": dict(
+            StarTools=SimpleNamespace(get_data_dir=lambda name: tmp_path)
         ),
-        (None, False),
-    ],
-)
-async def test_incomplete_provider_still_injects(adapter, provider, temporary):
-    plugin, event, _ = adapter
-    await plugin.service.generate()
-    plugin.config["injection_mode"] = "fake_tool_call"
-    if provider is None:
-        plugin.context.get_using_provider.side_effect = RuntimeError("no provider")
-    else:
-        plugin.context.get_using_provider.return_value = provider
-    req = SimpleNamespace(contexts=[], extra_user_content_parts=[])
-    await plugin.on_llm_request(event, req)
-    if temporary:
-        assert req.extra_user_content_parts[0].temporary and not req.contexts
-    else:
-        assert req.contexts[-1]["content"].startswith("<life_state>")
-        assert not req.extra_user_content_parts
+    }
+    for name, attrs in modules.items():
+        monkeypatch.setitem(sys.modules, name, SimpleNamespace(**attrs))
+
+    package = "astrbot_plugin_dynamic_life_state"
+    for name in (package + ".main", package + ".core.webui"):
+        parent, _, attribute = name.rpartition(".")
+        monkeypatch.setitem(vars(sys.modules[parent]), attribute, None)
+        monkeypatch.delitem(sys.modules, name, raising=False)
+    context = Mock(registered_web_apis=[])
+
+    def register(route, handler, methods, desc):
+        routes = context.registered_web_apis
+        routes[:] = [r for r in routes if (r[0], r[2]) != (route, methods)]
+        routes.append((route, handler, methods, desc))
+
+    context.register_web_api.side_effect = register
+    try:
+        main = importlib.import_module(package + ".main")
+        yield main.DynamicLifeStatePlugin(context, {}), request
+    finally:
+        sys.modules.pop(package + ".main", None)
+        sys.modules.pop(package + ".core.webui", None)
 
 
-async def test_terminate_tolerates_changed_host_registry(adapter):
-    plugin, _, api = adapter
-
-    class ReadOnlyRegistry(list):
-        def __setitem__(self, key, value):
-            raise RuntimeError("registry unavailable")
-
-    for context in (
-        SimpleNamespace(),
-        SimpleNamespace(registered_web_apis=()),
-        SimpleNamespace(registered_web_apis=ReadOnlyRegistry()),
-    ):
-        plugin.page_api = api.SchedulePageApi(plugin.context, plugin.service)
-        plugin.page_api.register()
-        plugin.page_api.context = context
+async def test_bad_bridge_json_cannot_erase_settings_and_reload_keeps_new_routes(host):
+    plugin, request = host
+    await plugin.initialize()
+    registry = plugin.context.registered_web_apis
+    try:
+        trigger = plugin.scheduler.get_job("dynamic_life_state_daily").trigger
+        assert str(trigger.timezone) == "Asia/Shanghai"
+        now = datetime(2026, 11, 27, 9, tzinfo=trigger.timezone)
+        assert trigger.get_next_fire_time(None, now) == now.replace(day=28, hour=0)
+        await plugin.service.save_customization({"routine_skeleton": "早起"})
+        save = next(
+            handler
+            for path, handler, methods, _ in registry
+            if path.endswith("/customization/save") and methods == ["POST"]
+        )
+        request.json.side_effect = lambda default=None: default
+        response = await save()
+        assert response.status_code == 200 and response.body["status"] == "error"
+        assert "JSON" in response.body["message"]
+        assert (await plugin.service.get_customization({}))[
+            "routine_skeleton"
+        ] == "早起"
+        replacement = type(plugin.page_api)(plugin.context, plugin.service)
+        replacement.register()
+        new_routes = list(registry)
+    finally:
         await plugin.terminate()
-        assert plugin.page_api._routes == []
+    assert registry == new_routes and all(r[1] is not save for r in registry)
+    assert not plugin.scheduler.running
+    replacement.unregister()
+    assert not registry
+
+
+async def test_config_and_weather_routes_use_host_persistence_and_error_envelope(host):
+    plugin, request = host
+
+    class Config(dict):
+        save_config = Mock()
+
+    plugin.config = Config(timezone="America/New_York")
+    await plugin.initialize()
+    try:
+        trigger = plugin.scheduler.get_job("dynamic_life_state_daily").trigger
+        assert str(trigger.timezone) == "America/New_York"
+        assert plugin.service.clock.now().tzinfo == trigger.timezone
+        now = datetime(2026, 3, 8, 12, tzinfo=trigger.timezone)
+        assert trigger.get_next_fire_time(None, now) == now.replace(day=9, hour=0)
+        handlers = {
+            (methods[0], endpoint): handler
+            for _, handler, methods, endpoint in plugin.context.registered_web_apis
+        }
+        config = (await handlers["GET", "config/get"]()).body
+        assert "timezone" not in config
+        request.json.return_value = {**config, "history_retention_days": -1}
+        result = await handlers["POST", "config/save"]()
+        assert result.body["history_retention_days"] == -1
+        assert plugin.config["timezone"] == "America/New_York"
+        plugin.config.save_config.assert_called_once_with()
+        request.json.return_value = {}
+        denied = await handlers["POST", "schedule/weather/refresh"]()
+        assert denied.status_code == 200
+        assert denied.body == {"status": "error", "message": "当前未启用真实天气模式。"}
+    finally:
+        await plugin.terminate()
+
+
+async def test_gemini_override_is_temporary_and_hook_failure_is_isolated(host, service):
+    plugin, _ = host
+    plugin.service = service
+    await service.generate()
+    service.raw_config["injection_mode"] = "fake_tool_call"
+    event = SimpleNamespace(unified_msg_origin="on", get_extra=lambda key: None)
+    plugin.context.get_using_provider.return_value = SimpleNamespace(
+        provider_config={"type": "openai"}
+    )
+    req = SimpleNamespace(model="gemini-pro", contexts=[], extra_user_content_parts=[])
+    await plugin.on_llm_request(event, req)
+    (part,) = req.extra_user_content_parts
+    assert part._no_save and "复习" in part.text and not req.contexts
+    service.injection = AsyncMock(side_effect=RuntimeError("unavailable"))
+    await plugin.on_llm_request(event, req)
+    assert req.extra_user_content_parts == [part] and not req.contexts

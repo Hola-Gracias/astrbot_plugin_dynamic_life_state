@@ -1,8 +1,88 @@
+import { api } from "./api.js";
+import { app, dayPrefix, fieldVisible, text } from "./state.js";
+import {
+  askConfirm, button, els, explainErrorMessage, fieldWrap, h, infoBox,
+  panelHead, pill, showError, showToast, updateEditActions,
+} from "./ui.js";
+
 /* 规划页签：生效规划、编辑表单、启停删除与归档恢复。 */
 
-/* ------------------------------------------------------------------ */
-/* 规划页签                                                            */
-/* ------------------------------------------------------------------ */
+let planList = { active: [], archived: [] };
+let planForm = null;
+let planError = "";
+let renderChrome;
+let archiveOpen = false;
+let reloadDay;
+export let dirty = false;
+
+export async function beginEdit(reload, updateChrome) {
+  renderChrome = updateChrome;
+  reloadDay = reload;
+  await readPlans();
+}
+
+export function discard() {
+  planForm = null;
+  planError = "";
+  dirty = false;
+}
+
+export function renderActions() {
+  els.saveBtn.hidden = !planForm || (!dirty && planForm.mode !== "restore");
+  updateEditActions(dirty, !app.saving);
+}
+
+function refreshEditor() {
+  renderActions();
+  els.plansPanel.replaceChildren(render());
+}
+
+async function readPlans() {
+  const data = await api.getPlans();
+  planList = {
+    active: Array.isArray(data.active_plans) ? data.active_plans : [],
+    archived: Array.isArray(data.archived_plans) ? data.archived_plans : [],
+  };
+  if (data.today) {
+    app.today = text(data.today);
+  }
+}
+
+export function render() {
+  if (app.editing) {
+    return renderPlansEditor();
+  }
+  const panel = h("section", "panel panel--pad");
+  const visible = fieldVisible("long_term_plans");
+  const plans =
+    app.payload && Array.isArray(app.payload.active_plans)
+      ? app.payload.active_plans
+      : [];
+  panel.append(
+    panelHead(
+      null,
+      dayPrefix() + " · 生效规划",
+      [
+        visible ? pill(plans.length + " 条", "muted") : null,
+        !visible ? pill("对 Bot 隐藏", "warn") : null,
+      ]
+    )
+  );
+  if (!visible) {
+    panel.append(infoBox("当前配置对 Bot 隐藏，切至全量可查看"));
+    return panel;
+  }
+  if (!plans.length) {
+    panel.append(infoBox("该日期没有生效的规划。"));
+    return panel;
+  }
+  const list = h("div", "plan-list");
+  for (const plan of plans) {
+    list.append(planCard(plan, { editable: false }));
+  }
+  panel.append(list);
+  return panel;
+}
 
 function planPhase(plan) {
   if (plan.status === "ended") {
@@ -63,13 +143,13 @@ function planCard(plan, options) {
       "btn btn--ghost btn--sm",
       () =>
         planAction(
-          "plans/save",
+          api.savePlan,
           { ...plan, enabled: !plan.enabled },
           plan.enabled ? "规划已停用。" : "规划已启用。"
         )
     );
     const edit = button("编辑", "btn btn--ghost btn--sm", () => {
-      app.planForm = {
+      planForm = {
         mode: "save",
         id: plan.id,
         title: plan.title,
@@ -78,14 +158,13 @@ function planCard(plan, options) {
         end_date: plan.end_date,
         enabled: Boolean(plan.enabled),
       };
-      app.planFormDirty = false;
-      app.planError = "";
-      app.dirty = false;
-      renderAll();
+      planError = "";
+      dirty = false;
+      refreshEditor();
     });
     const remove = button("删除", "btn btn--danger btn--sm", async () => {
       if (await askConfirm("删除规划「" + plan.title + "」？", "删除")) {
-        planAction("plans/delete", { id: plan.id }, "规划已删除。");
+        planAction(api.deletePlan, { id: plan.id }, "规划已删除。");
       }
     });
     actions.append(toggle, edit, remove);
@@ -96,7 +175,7 @@ function planCard(plan, options) {
     const actions = h("div", "panel__actions");
     actions.append(
       button("延期恢复", "btn btn--ghost btn--sm", () => {
-        app.planForm = {
+        planForm = {
           mode: "restore",
           id: plan.id,
           title: plan.title,
@@ -105,10 +184,9 @@ function planCard(plan, options) {
           end_date: "",
           enabled: true,
         };
-        app.planFormDirty = false;
-        app.planError = "";
-        app.dirty = false;
-        renderAll();
+        planError = "";
+        dirty = false;
+        refreshEditor();
       }),
       button("永久删除", "btn btn--danger btn--sm", async () => {
         if (
@@ -118,7 +196,7 @@ function planCard(plan, options) {
           )
         ) {
           planAction(
-            "plans/delete",
+            api.deletePlan,
             { id: plan.id, archived: true },
             "归档规划已永久删除。"
           );
@@ -130,49 +208,12 @@ function planCard(plan, options) {
   return card;
 }
 
-function renderPlansPanel() {
-  if (app.editing) {
-    return renderPlansEditor();
-  }
-  const panel = h("section", "panel panel--pad");
-  const fields = visibleFields();
-  const visible = app.mode === "full" || fields.has("long_term_plans");
-  const plans =
-    app.payload && Array.isArray(app.payload.active_plans)
-      ? app.payload.active_plans
-      : [];
-  panel.append(
-    panelHead(
-      null,
-      dayPrefix() + " · 生效规划",
-      [
-        visible ? pill(plans.length + " 条", "muted") : null,
-        !visible ? pill("对 Bot 隐藏", "warn") : null,
-      ]
-    )
-  );
-  if (!visible) {
-    panel.append(infoBox("当前配置对 Bot 隐藏，切至全量可查看"));
-    return panel;
-  }
-  if (!plans.length) {
-    panel.append(infoBox("该日期没有生效的规划。"));
-    return panel;
-  }
-  const list = h("div", "plan-list");
-  for (const plan of plans) {
-    list.append(planCard(plan, { editable: false }));
-  }
-  panel.append(list);
-  return panel;
-}
-
 function renderPlansEditor() {
   const panel = h("section", "panel panel--pad plans-editor");
   panel.append(
     panelHead(null, "规划管理", [
-      pill(app.plans.active.length + " / " + app.meta.limits.active_plans + " 条", "muted"),
-      button("新建规划", "btn btn--primary btn--sm", newPlan),
+      pill(planList.active.length + " / " + app.meta.limits.active_plans + " 条", "muted"),
+      planForm ? null : button("新建规划", "btn btn--primary btn--sm", newPlan),
     ])
   );
   panel.append(
@@ -183,33 +224,34 @@ function renderPlansEditor() {
     )
   );
 
-  if (app.planForm) {
-    panel.append(renderPlanForm());
+  if (planForm) {
+    panel.append(renderPlanForm(planForm));
+    return panel;
   }
 
-  if (!app.plans.active.length) {
+  if (!planList.active.length) {
     panel.append(infoBox("暂无规划，点击「新建规划」开始。"));
   } else {
     const list = h("div", "plan-list");
-    for (const plan of app.plans.active) {
+    for (const plan of planList.active) {
       list.append(planCard(plan, { editable: true }));
     }
     panel.append(list);
   }
 
   const archive = h("details", "archive");
-  archive.open = app.archiveOpen;
+  archive.open = archiveOpen;
   archive.addEventListener("toggle", () => {
-    app.archiveOpen = archive.open;
+    archiveOpen = archive.open;
   });
   archive.append(
-    h("summary", "", "已归档规划（" + app.plans.archived.length + "）")
+    h("summary", "", "已归档规划（" + planList.archived.length + "）")
   );
   const archiveBody = h("div", "archive__body");
-  if (!app.plans.archived.length) {
+  if (!planList.archived.length) {
     archiveBody.append(h("p", "meta", "暂无归档规划。"));
   } else {
-    for (const plan of app.plans.archived) {
+    for (const plan of planList.archived) {
       archiveBody.append(planCard(plan, { archived: true, editable: true }));
     }
   }
@@ -218,44 +260,44 @@ function renderPlansEditor() {
   return panel;
 }
 
-function renderPlanForm() {
+function renderPlanForm(draft) {
   const form = document.createElement("form");
   form.className = "plan-form";
   form.id = "planForm";
-  const restoring = app.planForm.mode === "restore";
+  const restoring = draft.mode === "restore";
   form.append(
     h(
       "h3",
       "plan-form__title",
-      restoring ? "延期恢复「" + app.planForm.title + "」" : app.planForm.id ? "编辑规划" : "新建规划"
+      restoring ? "延期恢复「" + draft.title + "」" : draft.id ? "编辑规划" : "新建规划"
     )
   );
 
   const title = document.createElement("input");
   title.type = "text";
   title.maxLength = app.meta.limits.title;
-  title.value = app.planForm.title;
+  title.value = draft.title;
   title.disabled = restoring;
 
   const detail = document.createElement("textarea");
   detail.rows = 3;
   detail.maxLength = app.meta.limits.detail;
-  detail.value = app.planForm.detail;
+  detail.value = draft.detail;
   detail.disabled = restoring;
 
   const start = document.createElement("input");
   start.type = "date";
-  start.value = app.planForm.start_date;
+  start.value = draft.start_date;
   start.disabled = restoring;
 
   const end = document.createElement("input");
   end.type = "date";
-  end.value = app.planForm.end_date;
-  end.min = restoring ? app.today : app.planForm.start_date || app.today;
+  end.value = draft.end_date;
+  end.min = restoring ? app.today : draft.start_date || app.today;
 
   const enabled = document.createElement("input");
   enabled.type = "checkbox";
-  enabled.checked = app.planForm.enabled;
+  enabled.checked = draft.enabled;
   enabled.disabled = restoring;
 
   const grid = h("div", "form-grid");
@@ -272,32 +314,29 @@ function renderPlanForm() {
   );
   form.append(grid);
 
-  const error = h("p", "plan-form__error", app.planError);
-  error.hidden = !app.planError;
+  const error = h("p", "plan-form__error", planError);
+  error.hidden = !planError;
   form.append(error);
 
   const actions = h("div", "panel__actions");
   actions.append(
-    button(
-      restoring ? "确认恢复" : "保存规划",
-      "btn btn--primary btn--sm",
-      () => submitPlanForm()
-    ),
     button("取消", "btn btn--ghost btn--sm", closePlanForm)
   );
   form.append(actions);
 
   const markDirty = () => {
-    app.planForm.title = title.value;
-    app.planForm.detail = detail.value;
-    app.planForm.start_date = start.value;
-    app.planForm.end_date = end.value;
-    app.planForm.enabled = enabled.checked;
-    app.planFormDirty = true;
-    app.dirty = true;
-    app.planError = "";
+    if (draft !== planForm) {
+      return;
+    }
+    draft.title = title.value;
+    draft.detail = detail.value;
+    draft.start_date = start.value;
+    draft.end_date = end.value;
+    draft.enabled = enabled.checked;
+    dirty = true;
+    planError = "";
     error.hidden = true;
-    renderChrome();
+    renderActions();
   };
   for (const control of [title, detail, start, end, enabled]) {
     control.addEventListener("input", markDirty);
@@ -315,7 +354,7 @@ function renderPlanForm() {
 }
 
 function newPlan() {
-  app.planForm = {
+  planForm = {
     mode: "save",
     id: "",
     title: "",
@@ -324,22 +363,22 @@ function newPlan() {
     end_date: "",
     enabled: true,
   };
-  app.planFormDirty = false;
-  app.planError = "";
-  app.dirty = false;
-  renderAll();
+  planError = "";
+  dirty = false;
+  refreshEditor();
 }
 
-function closePlanForm() {
-  app.planForm = null;
-  app.planFormDirty = false;
-  app.planError = "";
-  app.dirty = false;
-  renderAll();
+export function closePlanForm() {
+  if (!planForm) {
+    return false;
+  }
+  discard();
+  refreshEditor();
+  return true;
 }
 
 function validatePlanForm() {
-  const form = app.planForm;
+  const form = planForm;
   if (!form) {
     return "";
   }
@@ -366,12 +405,12 @@ function validatePlanForm() {
 }
 
 async function submitPlanForm() {
-  if (!app.planForm || app.planSaving) {
+  if (!planForm || app.saving) {
     return false;
   }
   const error = validatePlanForm();
   if (error) {
-    app.planError = error;
+    planError = error;
     const node = els.plansPanel.querySelector(".plan-form__error");
     if (node) {
       node.textContent = error;
@@ -380,7 +419,7 @@ async function submitPlanForm() {
     showToast(error, true);
     return false;
   }
-  const form = app.planForm;
+  const form = planForm;
   const body =
     form.mode === "restore"
       ? { id: form.id, end_date: form.end_date }
@@ -392,75 +431,44 @@ async function submitPlanForm() {
           end_date: form.end_date,
           enabled: form.enabled,
         };
-  app.planSaving = true;
-  showError("");
-  renderChrome();
-  try {
-    const result = await bridge.apiPost(
-      form.mode === "restore" ? "plans/restore" : "plans/save",
-      body
-    );
-    app.planForm = null;
-    app.planFormDirty = false;
-    app.planError = "";
-    app.dirty = false;
-    await readPlans();
-    await load(app.date);
-    showToast((result && result.message) || "规划已保存。");
-    return true;
-  } catch (exception) {
-    app.planError = explainErrorMessage(exception && exception.message);
-    showError(app.planError);
-    showToast(app.planError, true);
+  const request = form.mode === "restore" ? api.restorePlan : api.savePlan;
+  return planAction(request, body, "规划已保存。", true);
+}
+
+async function planAction(request, body, successMessage, submitting = false) {
+  if (app.saving) {
     return false;
-  } finally {
-    app.planSaving = false;
-    renderAll();
   }
-}
-
-async function planAction(path, body, successMessage) {
-  if (app.planSaving) {
-    return;
-  }
-  app.planSaving = true;
-  showError("");
+  app.saving = true;
   renderChrome();
+  showError("");
   try {
-    const result = await bridge.apiPost(path, body);
-    await readPlans();
-    await load(app.date);
-    showToast((result && result.message) || successMessage);
-  } catch (error) {
-    showError(explainErrorMessage(error && error.message));
-    showToast("操作失败。", true);
-  } finally {
-    app.planSaving = false;
-    renderAll();
-  }
-}
-
-async function finishPlansEditing() {
-  if (app.planSaving) {
-    return;
-  }
-  if (app.planForm) {
-    const saved = await submitPlanForm();
-    if (!saved) {
-      return;
+    const result = await request(body);
+    if (submitting) {
+      discard();
     }
+    await readPlans();
+    await reloadDay(app.date);
+    showToast(result?.message || successMessage);
+    return true;
+  } catch (error) {
+    const message = explainErrorMessage(error.message);
+    if (submitting) {
+      planError = message;
+    }
+    showError(message);
+    showToast(submitting ? message : "操作失败。", true);
+    refreshEditor();
+    return false;
+  } finally {
+    app.saving = false;
+    renderChrome();
   }
-  exitEditing();
-  renderAll();
 }
 
-async function enterPlansEditing() {
-  try {
-    await readPlans();
-  } catch (error) {
-    showError(explainErrorMessage(error && error.message));
+export async function save() {
+  if (app.saving) {
     return false;
   }
-  app.plansLoaded = true;
-  return true;
+  return submitPlanForm();
 }

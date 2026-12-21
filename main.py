@@ -9,9 +9,10 @@ from astrbot.core.config.astrbot_config import AstrBotConfig
 from astrbot.core.provider.entities import ProviderRequest
 from astrbot.core.star.star_tools import StarTools
 
+from .core.models import PluginConfig
 from .core.service import LifeStateService
 from .core.webui import PLUGIN_NAME, SchedulePageApi
-from .utils.time_slot import CHINA_TIMEZONE, SystemClock
+from .utils.time_slot import SystemClock, resolve_timezone
 
 
 class DynamicLifeStatePlugin(Star):
@@ -23,20 +24,21 @@ class DynamicLifeStatePlugin(Star):
         self.service = None
 
     async def initialize(self):
+        _, tz = resolve_timezone(PluginConfig.from_mapping(self.config).timezone)
         self.service = LifeStateService(
             StarTools.get_data_dir(PLUGIN_NAME),
             self.config,
             self,
-            SystemClock(),
+            SystemClock(tz),
             logger,
         )
         self.service.initialize()
         self.page_api = SchedulePageApi(self.context, self.service)
-        self.scheduler = AsyncIOScheduler(timezone=CHINA_TIMEZONE)
+        self.scheduler = AsyncIOScheduler(timezone=tz)
         try:
             self.page_api.register()
             self.scheduler.add_job(
-                self.service.daily_generate,
+                self.service.midnight_generate,
                 "cron",
                 hour=0,
                 minute=0,
@@ -61,6 +63,9 @@ class DynamicLifeStatePlugin(Star):
         finally:
             if self.page_api:
                 self.page_api.unregister()
+
+    def save_config(self) -> None:
+        self.config.save_config()
 
     async def complete(self, provider_id: str, prompt: str, session_id: str) -> str:
         provider = (
@@ -95,9 +100,28 @@ class DynamicLifeStatePlugin(Star):
             return value.get("system_prompt") or value.get("prompt", "")
         return getattr(value, "system_prompt", None) or getattr(value, "prompt", "")
 
-    def _is_gemini(self, origin: str) -> bool:
+    def _is_gemini(self, event: AstrMessageEvent, req: ProviderRequest) -> bool:
+        """Check per-request overrides before the session's default provider.
+
+        Args:
+            event: Message event that may select a provider for this turn.
+            req: Request that may override the provider's model.
+
+        Returns:
+            Whether the request uses Gemini or Google GenAI.
+        """
         try:
-            provider = self.context.get_using_provider(origin)
+            model = (getattr(req, "model", None) or "").lower()
+            if "gemini" in model or "googlegenai" in model:
+                return True
+
+            get_extra = getattr(event, "get_extra", None)
+            selected = get_extra("selected_provider") if callable(get_extra) else None
+            provider = (
+                self.context.get_provider_by_id(selected)
+                if isinstance(selected, str) and selected
+                else self.context.get_using_provider(event.unified_msg_origin)
+            )
             config = getattr(provider, "provider_config", None)
             if isinstance(config, dict):
                 kind = str(config.get("type", "")).lower()
@@ -112,10 +136,16 @@ class DynamicLifeStatePlugin(Star):
 
     @filter.on_llm_request()
     async def on_llm_request(self, event: AstrMessageEvent, req: ProviderRequest):
+        """为当前模型请求注入生活状态。
+
+        Args:
+            event: 触发模型请求的消息事件。
+            req: 即将发送给模型的请求。
+        """
         try:
             origin = event.unified_msg_origin
             text = await self.service.injection(
-                origin, req.contexts, lambda: self._is_gemini(origin)
+                origin, req.contexts, lambda: self._is_gemini(event, req)
             )
             if text:
                 req.extra_user_content_parts.append(TextPart(text=text).mark_as_temp())

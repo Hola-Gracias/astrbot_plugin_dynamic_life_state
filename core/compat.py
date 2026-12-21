@@ -2,8 +2,9 @@ import re
 from collections.abc import Mapping
 from datetime import timezone
 from pathlib import Path
+from shutil import copyfile
 
-from ..utils.io import atomic_write_text, commit_json_files, read_json_object
+from ..utils.io import atomic_write_text, read_json_object
 from ..utils.time_slot import (
     NATURAL_SLOT_RANGES,
     SystemClock,
@@ -11,7 +12,21 @@ from ..utils.time_slot import (
     iso_date,
     parse_clock_time,
 )
-from .models import SCHEMA_VERSION, Clock, LifeState, Logger, TimelineEntry
+from ..utils.weather import FORECAST_SLOT_RANGES, WeatherSlot
+from .models import (
+    SCHEMA_VERSION,
+    Clock,
+    DailyState,
+    Environment,
+    Logger,
+    Plan,
+    PlanSnapshot,
+    Schedule,
+    TimelineEntry,
+    normalize_forecast_settings,
+    parse_timeline,
+)
+from .storage import StateStore
 
 
 def resolve_natural_slot_query(
@@ -27,7 +42,7 @@ def resolve_natural_slot_query(
     return [TimelineEntry(clock_text(start), clock_text(end), "空闲", outfit)]
 
 
-def _convert_state(raw: dict) -> LifeState:
+def _convert_timeline(raw: dict) -> list[TimelineEntry]:
     """Keep the old first-match precedence for every minute of the day.
 
     Args:
@@ -37,7 +52,7 @@ def _convert_state(raw: dict) -> LifeState:
         Sorted, disjoint slices, including both remnants of a split entry.
 
     Raises:
-        ValueError: No valid timeline or date could be recovered.
+        ValueError: No valid timeline could be recovered.
     """
     candidates = []
     rows = raw.get("timeline")
@@ -91,128 +106,142 @@ def _convert_state(raw: dict) -> LifeState:
                 {**entry.to_dict(), "start": clock_text(start), "end": clock_text(end)}
             )
         start = end
-    return LifeState.from_dict(
-        {
-            **raw,
-            "schema_version": SCHEMA_VERSION,
-            "timeline": timeline,
-            "active_plans": [],
-        }
+    return parse_timeline(timeline)
+
+
+def _legacy_slots(rows: list) -> list[WeatherSlot]:
+    if not isinstance(rows, list):
+        raise ValueError("天气时段格式无效。")
+    slots = [WeatherSlot.from_dict(row) for row in rows]
+    if None in slots:
+        raise ValueError("天气时段数据无效。")
+    return slots
+
+
+def _legacy_day(raw: dict, store: StateStore) -> DailyState:
+    day = iso_date(raw["date"]).isoformat()
+    legacy = not raw.get("schema_version")
+    entries = _convert_timeline(raw) if legacy else parse_timeline(raw["timeline"])
+    # Older daily records tolerated invalid individual weather samples.
+    slots = [
+        slot
+        for row in raw.get("weather", [])
+        if (slot := WeatherSlot.from_dict(row)) is not None
+    ]
+    source, place = "unknown", ""
+    if slots and slots[0].time in FORECAST_SLOT_RANGES:
+        source = "forecast"
+        forecast = store.forecast(day)
+        if forecast["slots"] == slots:
+            place = forecast["place"]
+    elif slots and slots == store.override(day):
+        source = "manual"
+    stamp = raw.get("generated_at") or ""
+    if not isinstance(stamp, str):
+        raise ValueError("日程生成时间格式无效。")
+    return DailyState(
+        date=day,
+        generated_at=stamp,
+        updated_at=stamp,
+        schedule=Schedule(
+            entries, raw.get("schedule_summary", ""), raw.get("style_summary", "")
+        ),
+        environment=Environment(
+            holiday=raw.get("holiday") or "无",
+            season=raw.get("season", ""),
+            weather_summary=raw.get("weather_summary", ""),
+            weather=slots,
+            weather_source=source,
+            place=place,
+            active_plans=[]
+            if legacy
+            else [PlanSnapshot(**p) for p in raw.get("active_plans", [])],
+        ),
     )
+
+
+def _import_document(store: StateStore, path: Path, raw: dict):
+    version = raw.get("schema_version", 0)
+    if version not in (0, 1):
+        raise ValueError("未知版本。")
+    if path.name == "weather_overrides.json":
+        overrides = raw["overrides"] if "schema_version" in raw else raw
+        if not isinstance(overrides, dict):
+            raise ValueError("天气覆写格式无效。")
+        parsed = [
+            (iso_date(day).isoformat(), _legacy_slots(rows))
+            for day, rows in overrides.items()
+        ]
+        for day, slots in parsed:
+            store.save_override(day, slots)
+    elif path.name == "weather_forecast.json":
+        settings = normalize_forecast_settings(raw)
+        if not isinstance(raw.get("summary", ""), str):
+            raise ValueError("预报摘要格式无效。")
+        if raw.get("slots"):
+            iso_date(raw["date"])
+            slots = _legacy_slots(raw["slots"])
+            if [s.time for s in slots] != list(FORECAST_SLOT_RANGES):
+                raise ValueError("预报时段不完整。")
+            store.save_forecast(
+                {
+                    **settings,
+                    "date": raw["date"],
+                    "slots": slots,
+                    "captured_at": "",
+                    "summary": raw.get("summary") or "",
+                }
+            )
+        store.save_setting("forecast", settings)
+    elif path.name == "customization.json":
+        values = {
+            k: raw.get(k, "")
+            for k in ("routine_skeleton", "style_preferences", "updated_at")
+        }
+        if not all(isinstance(v, str) for v in values.values()):
+            raise ValueError("生成定制格式无效。")
+        store.save_setting("customization", values)
+    elif path.name in ("plans.json", "plans_archive.json"):
+        plans, archive = store.load_plans()
+        ids = {p.id for p in plans + archive}
+        for item in raw["plans"]:
+            plan = Plan(**item)
+            if not isinstance(plan.enabled, bool) or not all(
+                isinstance(value, str)
+                for key, value in item.items()
+                if key != "enabled"
+            ):
+                raise ValueError("规划字段格式无效。")
+            iso_date(plan.start_date)
+            if plan.end_date:
+                iso_date(plan.end_date)
+            if plan.id in ids or plan.status not in ("active", "ended"):
+                raise ValueError("规划重复或状态无效。")
+            ids.add(plan.id)
+            (archive if plan.status == "ended" else plans).append(plan)
+        store.save_plans(plans, archive)
+    else:
+        if not version and raw.get("status") == "failed":
+            return
+        state = _legacy_day(raw, store)
+        if path.name != "life_state.json":
+            day = path.stem.removeprefix("life_state_").replace(".", "-")
+            if day != state.date or store.get(day) is not None:
+                raise ValueError("历史日程日期冲突。")
+        store.save_day(state)
+        if store.get(state.date) != state:
+            raise RuntimeError("日程导入校验失败。")
 
 
 def run_startup_migration(
-    data_dir: Path, raw_config: Mapping, logger: Logger, *, clock: Clock | None = None
+    store: StateStore,
+    raw_config: Mapping,
+    logger: Logger,
+    *,
+    clock: Clock | None = None,
 ) -> None:
-    """Migrate recognized documents and quarantine unreadable or conflicting originals.
-
-    Args:
-        data_dir: Plugin-owned data directory.
-        raw_config: AstrBot configuration before conversion to PluginConfig.
-        logger: Runtime log port.
-        clock: Clock for UTC backup directory names.
-
-    Raises:
-        OSError: Files could not be moved or committed.
-    """
-    history = data_dir / "history"
-    sources = [data_dir / "life_state.json"]
-    sources.extend(
-        sorted(
-            p
-            for p in history.glob("*.json")
-            if re.fullmatch(
-                r"(?:life_state_\d{4}\.\d{2}\.\d{2}|\d{4}-\d{2}-\d{2})\.json", p.name
-            )
-        )
-    )
-    changes = {}
-    unreadable = []
-    for path in sources:
-        if not path.exists():
-            continue
-        try:
-            raw = read_json_object(path)
-            if raw.get("schema_version") == SCHEMA_VERSION:
-                LifeState.from_dict(raw)
-                continue
-            if "schema_version" in raw and raw["schema_version"] != 0:
-                raise ValueError("未知版本。")
-            if raw.get("status") == "failed":
-                changes[path] = None
-                continue
-            state = _convert_state(raw)
-            dest = path
-            if path.parent == history:
-                name_date = path.stem.removeprefix("life_state_").replace(".", "-")
-                if iso_date(name_date).isoformat() != state.date:
-                    raise ValueError("历史文件日期不一致。")
-                dest = history / f"{state.date}.json"
-                if dest != path:
-                    if (
-                        dest.exists()
-                        and dest not in unreadable
-                        and changes.get(dest, True) is not None
-                    ):
-                        unreadable.append(path)
-                        continue
-            changes[dest] = state.to_dict()
-            if path != dest:
-                changes[path] = None
-        except (ValueError, TypeError, KeyError, OverflowError):
-            unreadable.append(path)
-    weather_path = data_dir / "weather_overrides.json"
-    if weather_path.exists():
-        try:
-            raw = read_json_object(weather_path)
-            if "schema_version" not in raw:
-                changes[weather_path] = {
-                    "schema_version": SCHEMA_VERSION,
-                    "overrides": raw,
-                }
-            elif raw["schema_version"] == SCHEMA_VERSION:
-                overrides = raw.get("overrides")
-                if not isinstance(overrides, dict):
-                    raise ValueError("天气覆写必须是按日期索引的对象。")
-                for day, slots in overrides.items():
-                    iso_date(day)
-                    if not isinstance(slots, list) or any(
-                        not isinstance(slot, dict) for slot in slots
-                    ):
-                        raise ValueError(f"{day} 的天气时段格式无效。")
-        except ValueError:
-            unreadable.append(weather_path)
-
-    if clock is None:
-        clock = SystemClock()
-    stamp = clock.now().astimezone(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
-    backup = data_dir / f"legacy_backup_{stamp}"
-    moved = []
-    try:
-        for path in unreadable:
-            dest = backup / path.relative_to(data_dir)
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            path.replace(dest)
-            moved.append((path, dest))
-        commit_json_files(changes)
-    except OSError:
-        rollback_error = None
-        for path, dest in reversed(moved):
-            try:
-                dest.replace(path)
-            except OSError as exc:
-                rollback_error = exc
-        if rollback_error:
-            logger.error(
-                f"Legacy rollback incomplete. Recovery files remain in {backup}"
-            )
-            raise OSError(f"备份回滚未完成，恢复文件位于 {backup}") from rollback_error
-        for directory in (backup / "history", backup):
-            if directory.exists():
-                directory.rmdir()
-        raise
-    if moved:
-        logger.warning(f"Invalid or conflicting life state files backed up to {backup}")
+    """Import legacy documents once. Keep originals intact even if SQLite rolls back."""
+    data_dir = store.path.parent
     template = raw_config.get("prompt_template")
     dest = data_dir / "legacy_prompt_template_backup.txt"
     if isinstance(template, str) and template.strip() and not dest.exists():
@@ -220,3 +249,53 @@ def run_startup_migration(
         logger.warning(
             "Legacy prompt_template backed up. 请将个人习惯迁移到 WebUI「生成定制」。"
         )
+
+    db = store.db
+    version = db.execute("PRAGMA user_version").fetchone()[0]
+    if version == SCHEMA_VERSION:
+        return
+    if version != 0:
+        raise ValueError(f"不支持的数据库版本：{version}。")
+    sources = [
+        data_dir / name
+        for name in (
+            "weather_overrides.json",
+            "weather_forecast.json",
+            "customization.json",
+            "plans.json",
+            "plans_archive.json",
+            "life_state.json",
+        )
+    ]
+    sources.extend(
+        sorted(
+            p
+            for p in (data_dir / "history").glob("*.json")
+            if re.fullmatch(
+                r"(?:life_state_\d{4}\.\d{2}\.\d{2}|\d{4}-\d{2}-\d{2})\.json", p.name
+            )
+        )
+    )
+    stamp = (
+        (clock or SystemClock())
+        .now()
+        .astimezone(timezone.utc)
+        .strftime("%Y%m%dT%H%M%S%fZ")
+    )
+    backup = data_dir / f"legacy_backup_{stamp}"
+    with db:
+        db.execute("BEGIN")
+        store.create_tables()
+        for path in sources:
+            if not path.exists():
+                continue
+            try:
+                _import_document(store, path, read_json_object(path))
+            except (ValueError, TypeError, KeyError, OverflowError) as exc:
+                dest = backup / path.relative_to(data_dir)
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                copyfile(path, dest)
+                logger.warning(
+                    f"Invalid or conflicting file backed up to {dest}: {exc}"
+                )
+        db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")

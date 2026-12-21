@@ -1,28 +1,49 @@
 import calendar
 import datetime
 import random
+import re
 from dataclasses import dataclass
 from typing import Protocol, TypeVar
 
-from .time_slot import NATURAL_SLOT_RANGES, TimeInterval
+from .time_slot import NATURAL_SLOT_RANGES, clock_text
 
 NATURAL_SLOT_NAMES = tuple(NATURAL_SLOT_RANGES)
+FORECAST_SLOT_RANGES = {
+    clock_text(hour): (hour, hour + 180) for hour in range(0, 1440, 180)
+}
+WEATHER_SLOT_RANGES = NATURAL_SLOT_RANGES | FORECAST_SLOT_RANGES
+WEATHER_LIMITS = {"temperature_min": -50, "temperature_max": 60, "wind": 40}
 
 
 @dataclass(slots=True)
 class WeatherSlot:
     """某个自然时段内的天气。
 
-    time 必须来自 NATURAL_SLOT_RANGES 的自然时段名称；天气由插件内置
-    季节模型生成，不依赖 LLM。
+    time 是自然时段名称或预报的起始钟点。
     """
 
     time: str
     condition: str
     temperature: int
+    start: str
+    end: str
     precipitation: str = "无"
     precipitation_probability: int = 0
     wind: str = ""
+
+    @classmethod
+    def at(
+        cls, time: str, condition: str, temperature: int, **details
+    ) -> "WeatherSlot":
+        start, end = WEATHER_SLOT_RANGES[time]
+        return cls(
+            time,
+            condition,
+            temperature,
+            start=clock_text(start),
+            end=clock_text(end),
+            **details,
+        )
 
     @classmethod
     def from_dict(cls, data: object) -> "WeatherSlot | None":
@@ -37,7 +58,7 @@ class WeatherSlot:
         if not isinstance(data, dict):
             return None
         time = data.get("time")
-        if not isinstance(time, str) or time.strip() not in NATURAL_SLOT_RANGES:
+        if not isinstance(time, str) or time.strip() not in WEATHER_SLOT_RANGES:
             return None
         condition = data.get("condition")
         if not isinstance(condition, str) or not condition.strip():
@@ -49,7 +70,11 @@ class WeatherSlot:
             temperature = int(raw_temperature)
         except (TypeError, ValueError):
             return None
-        if not -50 <= temperature <= 60:
+        if (
+            not WEATHER_LIMITS["temperature_min"]
+            <= temperature
+            <= WEATHER_LIMITS["temperature_max"]
+        ):
             return None
         precipitation = data.get("precipitation", "无")
         if not isinstance(precipitation, str):
@@ -64,13 +89,13 @@ class WeatherSlot:
         wind = data.get("wind", "")
         if not isinstance(wind, str):
             wind = ""
-        return cls(
+        return cls.at(
             time=time.strip(),
             condition=condition.strip()[:20],
             temperature=temperature,
             precipitation=precipitation.strip()[:20] or "无",
             precipitation_probability=max(0, min(100, probability)),
-            wind=wind.strip()[:40],
+            wind=wind.strip()[: WEATHER_LIMITS["wind"]],
         )
 
     def to_dict(self) -> dict:
@@ -167,126 +192,26 @@ _WIND_DIRECTIONS = ("北", "东北", "东", "东南", "南", "西南", "西", "�
 
 @dataclass(frozen=True, slots=True)
 class SeasonProfile:
-    """一个自然月的季节与穿搭约束。"""
+    """Calendar labels for display only."""
 
     month: int
     key: str
     label: str
-    description: str
-    outfit_guidance: str
-    forbidden_keywords: tuple[str, ...]
-    activity_guidance: str
 
 
-_MONTH_GUIDES: dict[int, SeasonProfile] = {
-    1: SeasonProfile(
-        1,
-        "winter",
-        "隆冬",
-        "一年中最冷的月份，严寒干燥，北方多风雪",
-        "羽绒服、厚毛衣、保暖内衣、长裤、围巾、手套、帽子",
-        ("短袖", "短裤", "凉鞋", "背心", "吊带", "露脐"),
-        "户外活动尽量安排在中午前后，注意防寒防滑",
-    ),
-    2: SeasonProfile(
-        2,
-        "winter",
-        "冬末",
-        "冬季末尾，寒意仍在，气温缓慢回升",
-        "羽绒服、厚外套、毛衣、长裤、围巾、手套",
-        ("短袖", "短裤", "凉鞋", "背心", "吊带", "露脐"),
-        "户外活动注意保暖，路面结冰时减少外出",
-    ),
-    3: SeasonProfile(
-        3,
-        "spring",
-        "初春",
-        "气温回升但乍暖还寒，多风，早晚仍冷",
-        "厚外套、毛衣、长裤，早晚注意保暖",
-        ("短袖", "短裤", "凉鞋", "背心", "吊带", "露脐"),
-        "多风，注意防风；适合踏青但要备外套",
-    ),
-    4: SeasonProfile(
-        4,
-        "spring",
-        "仲春",
-        "春暖花开，昼夜温差较大，偶有春雨",
-        "长袖衬衫、薄毛衣、风衣或夹克，早晚加外套",
-        ("短裤", "凉鞋"),
-        "适合户外活动，注意早晚温差",
-    ),
-    5: SeasonProfile(
-        5,
-        "spring",
-        "暮春",
-        "温暖舒适，日照增强，雨水增多",
-        "短袖或薄长袖、薄长裤、裙子，早晚备薄外套",
-        (),
-        "适合户外活动，注意防晒和补水",
-    ),
-    6: SeasonProfile(
-        6,
-        "summer",
-        "初夏",
-        "天气转热，雷阵雨开始增多",
-        "短袖、短裤、裙子、凉鞋，注意防晒",
-        ("羽绒服", "厚毛衣", "毛呢大衣", "围巾", "手套", "雪地靴"),
-        "避免正午暴晒，雷雨时转室内",
-    ),
-    7: SeasonProfile(
-        7,
-        "summer",
-        "盛夏",
-        "全年最热，闷热潮湿，强对流和雷阵雨频繁",
-        "短袖、短裤、裙子、凉鞋，注意防晒",
-        ("羽绒服", "厚毛衣", "毛呢大衣", "围巾", "手套", "雪地靴"),
-        "避免高温时段长时间户外活动，注意防暑补水；雷雨时转室内",
-    ),
-    8: SeasonProfile(
-        8,
-        "summer",
-        "夏末",
-        "暑热未退，早晚开始转凉",
-        "短袖、短裤、裙子，早晚备薄外套",
-        ("羽绒服", "厚毛衣", "毛呢大衣", "围巾", "手套", "雪地靴"),
-        "白天防暑，早晚可安排户外活动",
-    ),
-    9: SeasonProfile(
-        9,
-        "autumn",
-        "初秋",
-        "白天仍热，早晚转凉，空气逐渐干燥",
-        "短袖搭配薄外套或长裤，早晚加衣",
-        ("羽绒服", "厚毛衣", "毛呢大衣", "围巾", "手套", "雪地靴"),
-        "适合户外活动，早晚添衣",
-    ),
-    10: SeasonProfile(
-        10,
-        "autumn",
-        "仲秋",
-        "秋高气爽，昼夜温差明显，天气转凉",
-        "长袖、卫衣、薄毛衣、风衣",
-        ("短袖", "短裤", "凉鞋"),
-        "适合户外活动，注意补水防燥",
-    ),
-    11: SeasonProfile(
-        11,
-        "autumn",
-        "深秋",
-        "气温明显下降，早晚温差大，秋燥明显",
-        "长袖、毛衣、卫衣、风衣或外套，可搭配围巾",
-        ("短袖", "短裤", "凉鞋", "背心", "吊带", "露脐"),
-        "适合户外活动但注意保暖；雨雪天带伞或转室内",
-    ),
-    12: SeasonProfile(
-        12,
-        "winter",
-        "初冬",
-        "天气转冷，北方可能出现初雪，注意保暖",
-        "羽绒服、厚外套、毛衣、长裤、围巾、手套",
-        ("短袖", "短裤", "凉鞋", "背心", "吊带", "露脐"),
-        "户外活动缩短，注意防寒保暖和路面结冰",
-    ),
+_MONTH_GUIDES = {
+    1: SeasonProfile(1, "winter", "隆冬"),
+    2: SeasonProfile(2, "winter", "冬末"),
+    3: SeasonProfile(3, "spring", "初春"),
+    4: SeasonProfile(4, "spring", "仲春"),
+    5: SeasonProfile(5, "spring", "暮春"),
+    6: SeasonProfile(6, "summer", "初夏"),
+    7: SeasonProfile(7, "summer", "盛夏"),
+    8: SeasonProfile(8, "summer", "夏末"),
+    9: SeasonProfile(9, "autumn", "初秋"),
+    10: SeasonProfile(10, "autumn", "仲秋"),
+    11: SeasonProfile(11, "autumn", "深秋"),
+    12: SeasonProfile(12, "winter", "初冬"),
 }
 
 
@@ -295,15 +220,30 @@ class DayWeather:
     """一天逐时段的天气及季节上下文。"""
 
     date: str
-    season: SeasonProfile
+    season: SeasonProfile | None
     summary: str
     slots: list[WeatherSlot]
-    low: int
-    high: int
+    low: int | None
+    high: int | None
+    source: str
+    place: str = ""
+    captured_at: str = ""
+
+    @classmethod
+    def without_weather(cls, day: datetime.date) -> "DayWeather":
+        return cls(day.isoformat(), None, "", [], None, None, "none")
+
+    @property
+    def season_label(self) -> str:
+        return self.season.label if self.season else ""
+
+    @property
+    def is_forecast(self) -> bool:
+        return self.source == "forecast"
 
 
 def season_profile(month: int) -> SeasonProfile:
-    """返回指定自然月的季节与穿搭约束。
+    """Return the display label for a calendar month.
 
     Args:
         month: 自然月，1 到 12。
@@ -333,11 +273,6 @@ def condition_icon(condition: str) -> str:
         if key in value:
             return icon
     return "🌡️"
-
-
-def _slot_range_text(name: str) -> str:
-    start, end = NATURAL_SLOT_RANGES[name]
-    return f"{start // 60:02d}:{start % 60:02d}-{end // 60:02d}:{end % 60:02d}"
 
 
 def _lerp(start: int, end: int, ratio: float) -> float:
@@ -458,7 +393,7 @@ def _default_weather_slots(target_date: datetime.date) -> list[WeatherSlot]:
             probability = rng.randint(0, 10)
 
         slots.append(
-            WeatherSlot(
+            WeatherSlot.at(
                 time=name,
                 condition=condition,
                 temperature=temperature,
@@ -474,6 +409,8 @@ def _default_weather_slots(target_date: datetime.date) -> list[WeatherSlot]:
 def _assemble_day_weather(
     target_date: datetime.date,
     slots: list[WeatherSlot],
+    source: str,
+    latitude: float | None = None,
 ) -> DayWeather:
     """把时段列表组装成完整的一天天气。
 
@@ -484,33 +421,43 @@ def _assemble_day_weather(
     Returns:
         带季节、摘要和温度范围的完整天气。
     """
-    # Fill missing slots from the deterministic forecast in natural-slot order.
-    defaults = {slot.time: slot for slot in _default_weather_slots(target_date)}
-    for item in slots:
-        defaults[item.time] = item
-    ordered = [defaults[name] for name in NATURAL_SLOT_NAMES]
+    if source == "forecast":
+        ordered = sorted(slots, key=lambda slot: slot.time)
+    else:
+        defaults = {slot.time: slot for slot in _default_weather_slots(target_date)}
+        defaults.update((slot.time, slot) for slot in slots)
+        ordered = [defaults[name] for name in NATURAL_SLOT_NAMES]
     low_actual = min(slot.temperature for slot in ordered)
     high_actual = max(slot.temperature for slot in ordered)
-    morning = next(slot.condition for slot in ordered if slot.time == "早上")
-    afternoon = next(slot.condition for slot in ordered if slot.time == "下午")
+    morning = weather_at(ordered, 6 * 60)
+    afternoon = weather_at(ordered, 14 * 60)
+    morning = morning.condition if morning else ordered[0].condition
+    afternoon = afternoon.condition if afternoon else ordered[-1].condition
     transition = morning if morning == afternoon else f"{morning}转{afternoon}"
     wind = next((slot.wind for slot in ordered if slot.wind), "")
     summary = f"{transition}，{low_actual}~{high_actual}℃"
     if wind:
         summary += f"，{wind}"
+    month = target_date.month
+    if latitude is not None and latitude < 0:
+        month = (month + 5) % 12 + 1
     return DayWeather(
         date=target_date.isoformat(),
-        season=season_profile(target_date.month),
+        season=season_profile(month),
         summary=summary,
         slots=ordered,
         low=low_actual,
         high=high_actual,
+        source=source,
     )
 
 
 def generate_day_weather(
     target_date: datetime.date,
     override_slots: list[WeatherSlot] | None = None,
+    *,
+    source: str = "generated",
+    latitude: float | None = None,
 ) -> DayWeather:
     """生成或组装某一天的逐时段天气。
 
@@ -519,12 +466,12 @@ def generate_day_weather(
 
     Args:
         target_date: 目标自然日期。
-        override_slots: 可选的逐时段天气覆写。
+        override_slots: 手动天气覆写或完整的三小时预报。
 
     Returns:
         一整天的逐时段天气。
     """
-    return _assemble_day_weather(target_date, override_slots or [])
+    return _assemble_day_weather(target_date, override_slots or [], source, latitude)
 
 
 def format_weather_detail(slot: WeatherSlot) -> str:
@@ -546,65 +493,98 @@ def format_weather_detail(slot: WeatherSlot) -> str:
     return "，".join(parts)
 
 
-def format_weather_prompt(weather: DayWeather) -> str:
-    """格式化注入到日程生成提示词中的逐时段天气。
-
-    Args:
-        weather: 一天天气。
-
-    Returns:
-        可直接拼接到提示词中的天气文本。
-    """
-    lines = [
-        f"今日天气概览：{weather.summary}",
-        "逐时段天气（日程必须与对应时段天气一致）：",
-    ]
+def format_weather_slots(weather: DayWeather) -> str:
+    """Render observations without the daily summary or scheduling instructions."""
+    lines = []
     for slot in weather.slots:
-        lines.append(
-            f"- {slot.time}（{_slot_range_text(slot.time)}）："
-            f"{format_weather_detail(slot)}"
-        )
+        time_range = f"{slot.start}-{slot.end}"
+        label = time_range if weather.is_forecast else f"{slot.time}（{time_range}）"
+        lines.append(f"- {label}：{format_weather_detail(slot)}")
     return "\n".join(lines)
+
+
+def format_weather_prompt(weather: DayWeather) -> str:
+    return (
+        f"今日天气概览：{weather.summary}\n"
+        "逐时段天气（日程必须与对应时段天气一致）：\n" + format_weather_slots(weather)
+    )
+
+
+def _outfit_rules(weather: DayWeather) -> tuple[str, tuple[str, ...]]:
+    if weather.high is None or weather.low is None:
+        return "", ()
+    if weather.high <= 8:
+        return "注意保暖，可选羽绒服、厚外套、毛衣和长裤。", (
+            "短袖",
+            "短裤",
+            "凉鞋",
+            "背心",
+            "吊带",
+            "露脐",
+        )
+    if weather.high <= 16:
+        return "可选外套、毛衣、卫衣和长裤，早晚注意保暖。", ()
+    if weather.low >= 22 or weather.high >= 28:
+        return "穿着清爽透气，注意防晒。", (
+            "羽绒服",
+            "厚毛衣",
+            "毛呢大衣",
+            "围巾",
+            "手套",
+            "雪地靴",
+        )
+    return "按各时段气温灵活叠穿，可选长袖或短袖搭薄外套。", ()
 
 
 def format_season_prompt(weather: DayWeather) -> str:
-    """格式化注入到提示词中的季节、气温和穿搭约束。
-
-    Args:
-        weather: 一天天气。
-
-    Returns:
-        可直接拼接到提示词中的季节约束文本。
-    """
-    season = weather.season
+    """Derive clothing and activity guidance from the day's observations."""
+    if weather.low is None or weather.high is None:
+        return ""
+    guidance, forbidden = _outfit_rules(weather)
     lines = [
-        f"当前季节：{season.label}（{season.month}月，温带季风气候）",
-        f"季节特征：{season.description}",
         f"今日实际气温：{weather.low}~{weather.high}℃",
-        f"穿搭要求：{season.outfit_guidance}",
+        f"穿搭要求：{guidance}",
     ]
-    if season.forbidden_keywords:
-        lines.append(
-            "禁止出现以下与季节不符的穿搭："
-            + "、".join(season.forbidden_keywords)
-            + "。"
-        )
-    lines.append(f"天气与日程联动要求：{season.activity_guidance}")
+    if forbidden:
+        lines.append("禁止出现以下与气温不符的穿搭：" + "、".join(forbidden) + "。")
+    conditions = " ".join(f"{s.condition} {s.precipitation}" for s in weather.slots)
+    activities = []
+    if "雨" in conditions:
+        activities.append("下雨时外出带伞")
+    if "雷" in conditions:
+        activities.append("雷雨时优先安排室内活动")
+    if "雪" in conditions:
+        activities.append("降雪时注意防滑")
+    if weather.high >= 32:
+        activities.append("高温时段注意防暑补水")
+    if weather.low <= 0:
+        activities.append("低温时段注意防寒防滑")
+    if any(
+        int(level) >= 5
+        for s in weather.slots
+        for level in re.findall(r"(\d+)\s*级", s.wind)
+    ):
+        activities.append("大风时减少户外活动")
+    if activities:
+        lines.append("活动建议：" + "；".join(activities) + "。")
     return "\n".join(lines)
 
 
-def weather_for_interval(
-    slots: list[WeatherSlot], interval: TimeInterval
-) -> WeatherSlot | None:
-    by_name = {slot.time: slot for slot in slots}
-    names = [
-        name
-        for name, bounds in NATURAL_SLOT_RANGES.items()
-        if name in by_name and interval.overlap(*bounds)
-    ]
-    if not names:
-        return None
-    return by_name[max(names, key=lambda n: interval.overlap(*NATURAL_SLOT_RANGES[n]))]
+def weather_at(slots: list[WeatherSlot], minute: int) -> WeatherSlot | None:
+    """Find the weather covering a minute of the local day.
+
+    Args:
+        slots: A daily weather snapshot in either supported time grid.
+        minute: The minute of the local day.
+
+    Returns:
+        The weather covering that minute, if present.
+    """
+    current = clock_text(minute)
+    for slot in slots:
+        if slot.start <= current < slot.end:
+            return slot
+    return None
 
 
 class HasOutfit(Protocol):
@@ -617,20 +597,13 @@ Entry = TypeVar("Entry", bound=HasOutfit)
 
 def find_outfit_conflicts(
     entries: list[Entry],
-    season: SeasonProfile,
+    weather: DayWeather,
 ) -> list[tuple[Entry, str]]:
-    """查找与季节明显冲突的穿搭关键词。
-
-    Args:
-        entries: 生成的时间线条目。
-        season: 当前季节点。
-
-    Returns:
-        冲突条目和命中的关键词列表。
-    """
+    """Use the same temperature restrictions as the generation prompt."""
+    _, forbidden = _outfit_rules(weather)
     conflicts: list[tuple[Entry, str]] = []
     for entry in entries:
-        for keyword in season.forbidden_keywords:
+        for keyword in forbidden:
             if keyword in entry.outfit:
                 conflicts.append((entry, keyword))
                 break

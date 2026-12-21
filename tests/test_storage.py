@@ -1,92 +1,60 @@
-from datetime import datetime
-from pathlib import Path
+import json
+import sqlite3
+from datetime import timedelta
 
 import pytest
-from astrbot_plugin_dynamic_life_state.core.models import LifeState, TimelineEntry
-from astrbot_plugin_dynamic_life_state.core.storage import (
-    CustomizationStore,
-    PlanStore,
-    StateStore,
-    WeatherOverrideStore,
-    document,
-)
-from astrbot_plugin_dynamic_life_state.utils.io import (
-    atomic_write_json,
-    commit_json_files,
-    read_json_object,
-)
-from astrbot_plugin_dynamic_life_state.utils.time_slot import CHINA_TIMEZONE
-
-NOW = datetime(2026, 11, 27, tzinfo=CHINA_TIMEZONE)
 
 
-def test_rollover_and_retention(tmp_path):
-    store = StateStore(tmp_path)
-    for i in range(1, 11):
-        state = LifeState(
-            f"2026-11-{i:02d}", [TimelineEntry("00:00", "24:00", "睡觉", "睡衣")]
-        )
-        store.commit(state)
-    assert len(store.history_dates()) == 7 and store.history_dates()[-1] == "2026-11-03"
-    assert store.get("2026-11-09").timeline == state.timeline
-    assert store.current() == state
-    assert not list(tmp_path.rglob("*.tmp"))
+@pytest.mark.parametrize("operation", ["plan", "weather"])
+async def test_failed_day_write_rolls_back_related_changes_and_cache(
+    service, operation
+):
+    original = await service.generate()
+    db = service.states.db
+    db.execute("""CREATE TEMP TRIGGER reject_day BEFORE INSERT ON daily_state
+                  BEGIN SELECT RAISE(ABORT, 'quota'); END""")
+    with pytest.raises(sqlite3.IntegrityError, match="quota"):
+        if operation == "plan":
+            await service.save_plan({"title": "备考", "start_date": original.date})
+        else:
+            await service.save_weather(
+                {
+                    "date": original.date,
+                    "weather": [dict(time="凌晨", temperature=4, condition="晴")],
+                }
+            )
+    assert service.states.current() == original and not db.in_transaction
+    service.initialize()
+    assert service.states.current() == original
+    assert not (await service.list_plans({}))["active_plans"]
+    assert not (await service.get_state({}))["weather_override"]
 
 
-def test_batch_rollback(tmp_path, monkeypatch):
-    a, b = tmp_path / "a.json", tmp_path / "b.json"
-    atomic_write_json(a, document(old=True))
-    replace = Path.replace
-
-    def fail(path, target):
-        if target == b:
-            raise OSError("disk")
-        return replace(path, target)
-
-    monkeypatch.setattr(Path, "replace", fail)
-    with pytest.raises(OSError):
-        commit_json_files({a: document(old=False), b: document()})
-    assert (
-        read_json_object(a)["old"]
-        and not b.exists()
-        and not list(tmp_path.glob("*.tmp"))
-    )
-
-
-def test_override_pruning_and_custom_limits(tmp_path):
-    weather = WeatherOverrideStore(tmp_path)
-    atomic_write_json(
-        weather.path, document(overrides={"2026-11-26": [], "2026-11-27": []})
-    )
-    assert set(weather.load("2026-11-27")) == {"2026-11-27"}
-    assert read_json_object(weather.path)["overrides"] == {"2026-11-27": []}
-    custom = CustomizationStore(tmp_path)
-    assert custom.get()["updated_at"] == ""
-    result = custom.save({"routine_skeleton": "  八点  "}, NOW)
-    assert result == custom.get() and result["routine_skeleton"] == "八点"
-    with pytest.raises(ValueError):
-        custom.save({"style_preferences": "a" * 2001}, NOW)
-    assert custom.get() == result
+async def test_midnight_retention_uses_calendar_days_and_protects_references(
+    service, day
+):
+    service.raw_config.update(history_retention_days=-1, history_reference_days=1)
+    first = await service.generate()
+    service.clock.value += timedelta(days=10)
+    service.ports.complete.return_value = json.dumps({**day, "date": "2026-12-07"})
+    await service.midnight_generate()
+    assert service.states.available_dates() == ["2026-12-07", first.date]
+    service.raw_config["history_retention_days"] = 0
+    service.clock.value += timedelta(days=1)
+    service.ports.complete.side_effect = RuntimeError("unavailable")
+    await service.midnight_generate()
+    assert service.states.available_dates() == ["2026-12-07"]
+    service.raw_config["history_reference_days"] = 0
+    await service.midnight_generate()
+    service.initialize()
+    assert not service.states.available_dates() and service.states.current() is None
 
 
-def test_plan_boundaries_and_retention(tmp_path):
-    store = PlanStore(tmp_path)
-    plans, archive = store.load()
-    for i in range(52):
-        day = f"2026-{i // 25 + 1:02d}-{i % 25 + 1:02d}"
-        store.save(plans, dict(title=str(i), start_date=day, end_date=day), NOW)
-    assert store.settle_expired(plans, archive, NOW)
-    assert (
-        not plans and len(archive) == 50 and all(p.status == "ended" for p in archive)
-    )
-    for _ in range(5):
-        store.save(plans, dict(title="开会", start_date="2026-12-01", end_date=""), NOW)
-    with pytest.raises(ValueError, match="最多"):
-        store.save(plans, dict(title="考试", start_date="2026-12-31"), NOW)
-    store.save(
-        plans, dict(title="考试", start_date="2026-11-30", end_date="2026-11-30"), NOW
-    )
-    assert len(store.effective(plans, "2026-11-30")) == 1
-    assert len(store.effective(plans, "2026-12-31")) == 5
-    commit_json_files(store.changes(plans, archive))
-    assert store.load() == (plans, archive)
+async def test_calendar_and_recent_queries_skip_unrequested_bodies(service):
+    today = await service.generate()
+    with service.states.transaction():
+        service.states.db.execute("""INSERT INTO daily_state(day, generated_at, updated_at, schedule_json, environment_json)
+            VALUES ('2020-01-01', '', '', 'unreadable', 'unreadable')""")
+    assert service.states.available_dates() == [today.date, "2020-01-01"]
+    assert service.states.recent("2026-11-28", 1) == [today]
+    assert not service.states.recent(today.date, 0)

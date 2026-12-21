@@ -1,362 +1,241 @@
 import asyncio
 import json
-from datetime import timedelta
-from pathlib import Path
+import sqlite3
+from datetime import date, datetime, timedelta
+from unittest.mock import AsyncMock
 
 import pytest
+from astrbot_plugin_dynamic_life_state.core import service as service_module
+from astrbot_plugin_dynamic_life_state.core.models import CONTENT_FIELDS, PluginConfig
+from astrbot_plugin_dynamic_life_state.utils.holiday import get_holiday
+from astrbot_plugin_dynamic_life_state.utils.time_slot import (
+    CHINA_TIMEZONE,
+    resolve_timezone,
+)
 
 
-async def test_generation_lock_and_all_writers(service, day_payload):
-    entered, release = asyncio.Event(), asyncio.Event()
-
-    async def slow(*args):
-        entered.set()
-        await release.wait()
-        return json.dumps(day_payload)
-
-    service.ports.complete.side_effect = slow
-    first = asyncio.create_task(service.generate())
-    await entered.wait()
-    second = asyncio.create_task(service.generate())
-    for name in (
-        "save_schedule",
-        "save_weather",
-        "reset_weather",
-        "save_plan",
-        "delete_plan",
-        "restore_plan",
-        "save_customization",
-    ):
-        with pytest.raises(ValueError, match="正在生成，请等待完成后再操作"):
-            await asyncio.wait_for(getattr(service, name)({}), 0.5)
-    release.set()
-    assert await first == await second
-    assert service.ports.complete.await_count == 1
-
-
-async def test_missing_state_background_and_session_filter(service, day_payload):
-    service.raw_config.update(session_list_mode="whitelist", session_list=["on"])
-    assert (
-        await service.injection("off", [], lambda: False) is None
-        and service._background is None
-    )
-    assert await service.injection("on", [], lambda: False) is None
-    task = service._background
-    assert (
-        await service.injection("on", [], lambda: False) is None
-        and service._background is task
-    )
-    await task
-    assert "实验" in await service.injection("on", [], lambda: False)
-    assert "未启用" in await service.tool("off")
-
-
-async def test_today_plan_snapshots_archive_restore(service):
-    state = await service.generate()
-    plan = dict(title="备考", start_date=state.date, end_date=state.date)
-    await service.save_plan(plan)
-    saved = (await service.list_plans({}))["active_plans"][0]
-    assert service.states.current().active_plans[0].title == "备考"
-    await service.save_plan({**saved, "enabled": False})
-    assert service.states.current().active_plans == []
-    await service.save_plan({**saved, "end_date": "", "title": "长期"})
-    assert service.states.current().active_plans[0].end_date == ""
-    await service.save_plan(saved)
-    service.clock.now.return_value += timedelta(days=1)
-    archive = (await service.list_plans({}))["archived_plans"]
-    assert archive[0]["status"] == "ended"
-    await service.restore_plan({"id": saved["id"], "end_date": ""})
-    restored = (await service.list_plans({}))["active_plans"][0]
-    assert (
-        restored["id"] == saved["id"]
-        and restored["enabled"]
-        and restored["status"] == "active"
-    )
-    assert service.states.current().generated_at == state.generated_at
-    assert service.states.current().timeline == state.timeline
-    await service.delete_plan({"id": saved["id"]})
-    assert not (await service.list_plans({}))["active_plans"]
-
-
-async def test_archived_plan_rejoins_today(service):
-    state = await service.generate()
-    await service.save_plan(
-        dict(title="昨日", start_date="2026-11-25", end_date="2026-11-26")
-    )
-    archived = (await service.list_plans({}))["archived_plans"][0]
-    with pytest.raises(ValueError):
-        await service.restore_plan(dict(id=archived["id"], end_date="2026-11-26"))
-    await service.restore_plan(dict(id=archived["id"], end_date=state.date))
-    assert service.states.current().active_plans[0].id == archived["id"]
-    await service.delete_plan(dict(id=archived["id"]))
-    assert service.states.current().active_plans == []
-
-
-async def test_weather_sync_edit_and_reset(service):
-    old = await service.generate()
-    view = await service.get_state({})
-    manual = view["weather"]
-    manual[0]["temperature"] = -40
-    saved = await service.save_weather({"date": old.date, "weather": manual})
-    assert saved["message"] and saved["weather"][0]["temperature"] == -40
-    changed = service.states.current()
-    assert (
-        changed.weather[0].temperature == -40
-        and changed.generated_at == old.generated_at
-        and changed.timeline == old.timeline
-    )
-    reset = await service.reset_weather({"date": old.date})
-    assert reset["message"] and not reset["weather_override"]
-    assert service.states.current() == old
-    tomorrow = await service.save_weather({"date": "2026-11-28", "weather": manual})
-    assert (
-        tomorrow["is_tomorrow"]
-        and not tomorrow["editable"]
-        and tomorrow["weather_override"]
-    )
-    assert service.states.current() == old
-    with pytest.raises(ValueError):
-        await service.reset_weather({"date": "2026-11-26"})
-
-
-@pytest.mark.parametrize("operation", ["plan", "weather"])
-async def test_failed_snapshot_commit_rolls_back_stores(
-    service, monkeypatch, operation
-):
-    old = await service.generate()
-    root = service.directory
-    before = {p: p.read_bytes() for p in root.glob("*.json")}
-    replace = Path.replace
-
-    def fail(path, dest):
-        if dest == root / "life_state.json":
-            raise OSError("quota")
-        return replace(path, dest)
-
-    monkeypatch.setattr(Path, "replace", fail)
-    with pytest.raises(OSError):
-        if operation == "plan":
-            await service.save_plan(dict(title="plan", start_date=old.date))
-        else:
-            await service.save_weather(
-                dict(
-                    date=old.date,
-                    weather=[dict(time="凌晨", temperature=50, condition="晴")],
-                )
-            )
-    assert {p: p.read_bytes() for p in root.glob("*.json")} == before
-    assert service.states.current() == old
-
-
-async def test_admin_scope_and_tool(service):
-    await service.generate()
-    service.raw_config.update(injection_content_fields={"mood": True})
-    tool = await service.tool("umo")
-    assert "专注" in tool and "针织衫" not in tool and "实验室" not in tool
-    for action, arg in (("show", "上午"), ("show", "09:30"), ("full", "")):
-        reply = [m async for m in service.command(action, arg)][-1]
-        assert "针织衫" in reply and "实验室" in reply
-    assert service.ports.complete.await_count == 1
-
-
-async def test_manual_timeline_validation_and_preservation(service, day_payload):
-    old = await service.generate()
-    with pytest.raises(ValueError, match="重叠"):
-        await service.save_schedule(
-            {**day_payload, "timeline": day_payload["timeline"] * 2}
+def test_configured_timezones_select_national_holidays():
+    holidays = {
+        "Asia/Shanghai": date(2026, 10, 1),
+        "Asia/Tokyo": date(2026, 2, 11),
+        "Europe/London": date(2026, 5, 4),
+        "America/New_York": date(2026, 7, 4),
+        "America/Los_Angeles": date(2026, 7, 4),
+    }
+    for name, holiday in holidays.items():
+        key, tz = resolve_timezone(name)
+        assert (
+            PluginConfig.from_mapping({"timezone": name}).timezone
+            == key
+            == tz.key
+            == name
         )
-    saved = await service.save_schedule(
-        {**day_payload, "timeline": day_payload["timeline"][:1]}
-    )
-    assert saved["state"] == (await service.get_state({}))["state"]
-    assert saved["state"]["timeline"][0]["weather"]["time"] == "早上"
-    updated = service.states.current()
-    assert (
-        updated.generated_at == old.generated_at
-        and updated.timeline == old.timeline[:1]
-    )
+        assert get_holiday(holiday, name) != "无"
+        assert get_holiday(date(2026, 11, 27), name) == "无"
+    for invalid in ("UTC", None, []):
+        assert resolve_timezone(invalid) == ("Asia/Shanghai", CHINA_TIMEZONE)
+        assert (
+            PluginConfig.from_mapping({"timezone": invalid}).timezone == "Asia/Shanghai"
+        )
+    assert get_holiday(date(2026, 10, 1), "UTC") == get_holiday(date(2026, 10, 1))
 
 
-async def test_injection_reads_committed_memory(service, monkeypatch):
-    await service.generate()
-
-    def unexpected_read(*args, **kwargs):
-        raise AssertionError("The foreground hook must not read storage")
-
-    monkeypatch.setattr(Path, "read_text", unexpected_read)
-    assert "实验" in await service.injection("umo", [], lambda: False)
-
-
-async def test_close_cancels_cold_start(service):
-    entered = asyncio.Event()
-
-    async def pending(*args):
-        entered.set()
-        await asyncio.Event().wait()
-
-    service.ports.complete.side_effect = pending
-    await service.injection("umo", [], lambda: False)
-    await entered.wait()
-    await service.close()
-    assert service._background.cancelled() and service.states.current() is None
-    await service.save_customization({"routine_skeleton": "作息"})
-
-
-async def test_bot_view_empty_before_generation(service):
-    service.raw_config.update(injection_time_scope="full", injection_content_fields=[])
-    result = await service.get_state({})
-    assert result["bot_view"] == {
-        "time_scope": "full",
-        "content_fields": [],
-        "slices": [],
-        "preview_text": "",
-    }
-    assert service._background is None
-    service.ports.complete.assert_not_awaited()
-
-
-async def test_bot_view_uses_live_injection_projection(service):
-    await service.generate()
-    service.clock.now.return_value = service.clock.now.return_value.replace(
-        hour=8, minute=30
-    )
-    service.raw_config.update(
-        injection_time_scope="prev_current_next", injection_content_fields=["mood"]
-    )
-    view = (await service.get_state({}))["bot_view"]
-    assert view["time_scope"] == "prev_current_next" and view["content_fields"] == [
-        "mood"
-    ]
-    assert [(s["role"], s["is_current"], s["schedule"]) for s in view["slices"]] == [
-        ("prev", False, "早餐"),
-        ("current", True, "空闲"),
-        ("next", False, "实验"),
-    ]
-    assert view["slices"][1] == {
-        "role": "current",
-        "is_current": True,
-        "is_idle": True,
-        "natural_slot": "早上",
-        "start": "08:00",
-        "end": "09:00",
-        "schedule": "空闲",
-    }
-    assert view["slices"][0]["mood"] == "专注"
-    assert all(
-        "weather" not in s and "outfit" not in s and "location" not in s
-        for s in view["slices"]
-    )
-    assert view["preview_text"] == await service.injection("umo", [], lambda: False)
-    service.raw_config.update(
-        injection_time_scope="full",
-        injection_content_fields={"weather": True, "outfit": True},
-    )
-    view = (await service.get_state({}))["bot_view"]
-    assert [s["role"] for s in view["slices"]] == ["prev", "current", "next", "next"]
-    assert (
-        view["slices"][1]["outfit"] == "针织衫"
-        and view["slices"][1]["weather"]["time"] == "早上"
-    )
-    assert view["preview_text"] == await service.injection("umo", [], lambda: False)
-    service.ports.complete.assert_awaited_once()
-
-
-async def test_bot_view_is_scoped_to_today(service):
-    await service.generate()
-    today = (await service.get_state({}))["bot_view"]
-    empty = {**today, "slices": [], "preview_text": ""}
-    assert today["slices"]
-    for date in ("2026-11-26", "2026-11-28"):
-        assert (await service.get_state({"date": date}))["bot_view"] == empty
-    service.clock.now.return_value += timedelta(days=1)
-    assert (await service.get_state({}))["bot_view"] == empty
-    service.ports.complete.assert_awaited_once()
-
-
-async def test_dedicated_bot_view_today_and_history(service, day_payload):
+async def test_generation_uses_local_date_and_holiday(service, day):
+    name, tz = resolve_timezone("America/Los_Angeles")
+    service.raw_config["timezone"] = name
+    service.clock.value = datetime(2026, 7, 5, 8, tzinfo=CHINA_TIMEZONE).astimezone(tz)
+    service.ports.complete.return_value = json.dumps({**day, "date": "2026-07-04"})
+    await service.save_weather({"mode": "disabled"})
     state = await service.generate()
-    await service.save_plan({"title": "复习", "start_date": state.date})
-    service.raw_config.update(
-        injection_time_scope="prev_current",
-        injection_content_fields=["weather", "holiday", "location", "long_term_plans"],
-    )
-    today = await service.get_bot_view({})
-    assert today["date"] == today["today"] == state.date
-    assert today["is_today"] and today["has_state"]
-    assert (today["current_time"], today["current_natural_slot"]) == ("09:20", "上午")
-    assert today["time_scope"] == "prev_current"
-    assert set(today["content_fields"]) == {
-        "holiday",
-        "weather",
-        "location",
-        "long_term_plans",
-    }
-    assert today["daily"] == {
-        "holiday": state.holiday,
-        "weather_summary": state.weather_summary,
-    }
-    assert len(today["weather"]) == 8 and today["active_plans"][0]["title"] == "复习"
-    assert [
-        (s["natural_slot"], s["is_current"], s["is_idle"]) for s in today["slices"]
-    ] == [("早上", False, False), ("上午", True, False)]
-    assert all(
-        "outfit" not in s and s["location"] == "实验室" and s["weather"]["icon"]
-        for s in today["slices"]
-    )
-    assert today["preview_text"] == await service.injection("umo", [], lambda: False)
-    assert today["slices"] == (await service.get_state({}))["bot_view"]["slices"]
-    service.clock.now.return_value += timedelta(days=1)
-    service.ports.complete.return_value = json.dumps(
-        {**day_payload, "date": "2026-11-28"}
-    )
-    await service.generate()
-    await service.delete_plan({"id": today["active_plans"][0]["id"]})
-    service.raw_config["injection_content_fields"] = ["long_term_plans", "mood"]
-    history = await service.get_bot_view({"date": state.date})
-    assert history["date"] == state.date and history["today"] == "2026-11-28"
-    assert (
-        history["has_state"]
-        and not history["is_today"]
-        and history["time_scope"] == "full"
-    )
-    assert history["current_time"] == history["current_natural_slot"] == ""
-    assert history["daily"] == {} and history["weather"] == []
-    assert history["active_plans"] == today["active_plans"]
-    assert [s["schedule"] for s in history["slices"]] == ["早餐", "实验", "记录"]
-    for s in history["slices"]:
-        assert not s["is_idle"] and not s["is_current"] and s["mood"] == "专注"
-        assert {"weather", "location", "outfit"}.isdisjoint(s)
-    assert history["preview_text"] == await service.tool("umo", state.date)
-    service.raw_config["injection_content_fields"] = []
-    hidden = await service.get_bot_view({"date": state.date})
-    assert hidden["active_plans"] == [] and "复习" not in hidden["preview_text"]
+    assert state.date == "2026-07-04" and state.generated_at.endswith("-07:00")
+    assert state.environment.holiday == get_holiday(date(2026, 7, 4), name) != "无"
+    assert state.environment.holiday in service.ports.complete.await_args.args[1]
+    assert (await service.get_state({}))["today"] == state.date
 
 
-@pytest.mark.parametrize("date", ["2026-11-26", "2026-11-27", "2026-11-28"])
-async def test_dedicated_bot_view_absent_snapshot_is_read_only(service, date):
-    before = {p: p.stat().st_mtime_ns for p in service.directory.rglob("*")}
-    result = await service.get_bot_view({"date": date})
-    assert set(result) == {
-        "date",
-        "today",
-        "is_today",
-        "has_state",
-        "current_time",
-        "current_natural_slot",
-        "time_scope",
-        "content_fields",
-        "daily",
-        "slices",
-        "weather",
-        "active_plans",
-        "preview_text",
-    }
-    assert (
-        not result["has_state"]
-        and result["daily"] == {}
-        and result["preview_text"] == ""
-    )
-    assert result["slices"] == result["weather"] == result["active_plans"] == []
-    assert before == {p: p.stat().st_mtime_ns for p in service.directory.rglob("*")}
+async def test_cold_start_is_session_scoped_and_never_waits_for_the_model(service, day):
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def blocked(*args):
+        started.set()
+        await release.wait()
+        return json.dumps(day)
+
+    service.ports.complete.side_effect = blocked
+    service.raw_config.update(session_list_mode="whitelist", session_list=["on"])
+    assert await service.injection("off", [], lambda: False) is None
     assert service._background is None
-    service.ports.complete.assert_not_awaited()
+    try:
+        assert (
+            await asyncio.wait_for(service.injection("on", [], lambda: False), 2)
+            is None
+        )
+        await asyncio.wait_for(started.wait(), 2)
+        task = service._background
+        assert (
+            await asyncio.wait_for(service.injection("on", [], lambda: False), 2)
+            is None
+        )
+        assert service._background is task and not service.states.db.in_transaction
+        with pytest.raises(ValueError, match="正在生成"):
+            await asyncio.wait_for(
+                service.save_customization({"routine_skeleton": "早起"}), 2
+            )
+    finally:
+        release.set()
+    await asyncio.wait_for(task, 2)
+    service.ports.complete.assert_awaited_once()
+    assert "复习" not in await service.tool("off")
+    service.states.db.set_authorizer(lambda *_: sqlite3.SQLITE_DENY)
+    assert "复习" in await service.injection("on", [], lambda: False)
+
+
+async def test_manual_edits_change_live_snapshot_without_rewriting_generation(
+    service, day
+):
+    await service.save_plan({"title": "原规划", "start_date": day["date"]})
+    original = await service.generate(extra="仅此次生成")
+    service.clock.value += timedelta(hours=1)
+    plan = (await service.list_plans({}))["active_plans"][0]
+    await service.save_plan({**plan, "title": "新规划"})
+    await service.save_weather(
+        {
+            "date": original.date,
+            "weather": [dict(time="凌晨", condition="阴", temperature=1)],
+        }
+    )
+    await service.save_schedule({**day, "schedule_summary": "新概况"})
+    service.initialize()
+    edited = service.states.current()
+    assert edited.generated_at == original.generated_at != edited.updated_at
+    assert edited.generation_context == original.generation_context
+    assert edited.generation_context.active_plans[0].title == "原规划"
+    assert edited.environment.weather_source == "manual"
+    assert edited.schedule.schedule_summary == "新概况"
+    text = await service.injection("on", [], lambda: False)
+    assert "新规划" in text and "原规划" not in text
+    assert "generation_context" not in (await service.get_state({}))["state"]
+    dump = "\n".join(service.states.db.iterdump())
+    assert "人设正文" not in dump and "仅此次生成" not in dump
+
+
+async def test_plan_expiry_and_restore_do_not_change_yesterday(service, day):
+    date = day["date"]
+    await service.save_plan({"title": "考试", "start_date": date, "end_date": date})
+    yesterday = await service.generate()
+    service.clock.value += timedelta(days=1)
+    before = service.states.db.total_changes
+    assert (await service.get_state({}))["state"] is None
+    (archived,) = (await service.list_plans({}))["archived_plans"]
+    assert service.states.db.total_changes == before
+    service.ports.complete.return_value = json.dumps({**day, "date": "2026-11-28"})
+    assert not (await service.generate()).environment.active_plans
+    await service.restore_plan({"id": archived["id"], "end_date": ""})
+    assert "考试" in await service.tool("on")
+    await service.delete_plan({"id": archived["id"]})
+    assert "考试" not in await service.tool("on")
+    assert service.states.get(date) == yesterday
+    assert "考试" in await service.tool("on", date)
+
+
+async def test_config_validation_and_persistence_are_all_or_nothing(
+    service, monkeypatch
+):
+    original = dict(service.raw_config)
+    initial = await service.get_config({})
+    valid = {**initial, "session_list_mode": "whitelist", "session_list": ["group"]}
+    for key, bad in (
+        ("session_list_mode", "invalid"),
+        ("session_list", [123]),
+        ("history_reference_days", True),
+        ("history_reference_days", 8),
+        ("history_retention_days", False),
+        ("history_retention_days", -2),
+        ("injection_mode", []),
+        ("injection_time_scope", "yesterday"),
+        ("injection_content_fields", ["invalid"]),
+        ("weather_forecast", {"mode": "forecast", "place": " "}),
+    ):
+        with pytest.raises(ValueError):
+            await service.save_config({**valid, key: bad})
+    service.ports.save_config.assert_not_called()
+    assert service.raw_config == original and not service.states.db.total_changes
+
+    fetch = AsyncMock()
+    monkeypatch.setattr(service_module, "fetch_weather_forecast", fetch)
+    service.ports.save_config.side_effect = OSError("disk full")
+    with pytest.raises(OSError):
+        await service.save_config(
+            {**valid, "weather_forecast": {"mode": "forecast", "place": "东京"}}
+        )
+    fetch.assert_not_awaited()
+    assert service.raw_config == original
+    assert await service.get_config({}) == initial
+    assert not service.states.db.total_changes
+
+
+async def test_failed_weather_commit_restores_host_config(service):
+    original = dict(service.raw_config)
+    data = await service.get_config({})
+    data.update(session_list=["new"], weather_forecast={"mode": "disabled"})
+    service.states.db.execute("""CREATE TEMP TRIGGER reject_settings BEFORE INSERT ON settings
+        BEGIN SELECT RAISE(ABORT, 'quota'); END""")
+    snapshots = []
+    service.ports.save_config.side_effect = lambda: snapshots.append(
+        dict(service.raw_config)
+    )
+    with pytest.raises(sqlite3.IntegrityError):
+        await service.save_config(data)
+    assert snapshots[-1] == service.raw_config == original
+    assert service.states.forecast_settings()["mode"] == "simulated"
+
+
+async def test_config_normalizes_lists_and_updates_bot_view_without_weather_request(
+    service, monkeypatch
+):
+    await service.generate()
+    service.raw_config.update(history_retention_days=-1, persona_id="persona")
+    with service.states.transaction():
+        service.states.save_setting("forecast", {"enabled": True, "place": "重庆"})
+    fetch = AsyncMock()
+    monkeypatch.setattr(service_module, "fetch_weather_forecast", fetch)
+    config = await service.get_config({})
+    assert config == {
+        "session_list_mode": "none",
+        "session_list": [],
+        "history_reference_days": 3,
+        "history_retention_days": -1,
+        "injection_mode": "extra_user_content_parts",
+        "injection_time_scope": "current",
+        "injection_content_fields": list(CONTENT_FIELDS),
+        "weather_forecast": {
+            "enabled": True,
+            "mode": "forecast",
+            "place": "重庆",
+            "fallback_policy": "none",
+        },
+    }
+    config.update(
+        session_list_mode="whitelist",
+        session_list=[" A ", "", "B", "A"],
+        history_retention_days=1,
+        injection_mode="fake_tool_call",
+        injection_time_scope="full",
+        injection_content_fields=["note", "outfit", "note"],
+    )
+    config["weather_forecast"]["place"] = " 重庆 "
+    result = await service.save_config(config)
+    assert result["session_list"] == ["A", "B"]
+    assert result["injection_content_fields"] == ["outfit", "note"]
+    assert result["history_retention_days"] == 1
+    assert result["message"] == "配置已保存。"
+    assert service.raw_config["persona_id"] == "persona"
+    service.ports.save_config.assert_called_once_with()
+    assert await service.injection("excluded", [], lambda: False) is None
+    preview = await service.get_bot_view({})
+    assert preview["time_scope"] == "full" and preview["content_fields"] == [
+        "outfit",
+        "note",
+    ]
+    fetch.assert_not_awaited()
+    service.ports.complete.assert_awaited_once()

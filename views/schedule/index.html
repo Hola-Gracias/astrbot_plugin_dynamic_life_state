@@ -1,0 +1,239 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>生活状态管理</title>
+    <link rel="stylesheet" href="./style.css" />
+  </head>
+  <body>
+    <div class="page">
+      <aside class="sidebar">
+        <div class="brand">
+          <span class="brand__mark" aria-hidden="true"><img src="./logo.png" alt="" /></span>
+          <p class="brand__title">动态生活状态工作台</p>
+        </div>
+
+        <nav class="side-nav" id="sideNav" aria-label="工作区">
+          <button class="side-nav__item is-active" type="button" data-section="schedule" aria-current="page">
+            <span class="side-nav__icon" aria-hidden="true"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 5h14a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2ZM7 3v4m10-4v4M3 10h18m-13 5 2.5 2.5L16 13" /></svg></span>
+            <span class="side-nav__label">日程状态</span>
+          </button>
+          <button class="side-nav__item" type="button" data-section="custom">
+            <span class="side-nav__icon" aria-hidden="true"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 16 12-12a2.8 2.8 0 0 1 4 4L8 20l-5 1ZM14 6l4 4M4 4v6M1 7h6m11 8v6m-3-3h6" /></svg></span>
+            <span class="side-nav__label">生成定制</span>
+          </button>
+          <button class="side-nav__item" type="button" data-section="settings">
+            <span class="side-nav__icon"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h4m4 0h10M3 12h10m4 0h4M3 18h4m4 0h10M7 6a2 2 0 1 0 4 0 2 2 0 1 0-4 0m6 6a2 2 0 1 0 4 0 2 2 0 1 0-4 0m-6 6a2 2 0 1 0 4 0 2 2 0 1 0-4 0" /></svg></span>
+            <span class="side-nav__label">配置</span>
+          </button>
+        </nav>
+
+        <div class="sidebar__foot">
+          <p class="meta">今天</p>
+          <p class="sidebar__today" id="sideToday">—</p>
+          <p class="meta" id="sideMeta">读取中…</p>
+        </div>
+      </aside>
+
+      <main class="main">
+        <header class="hero">
+          <div class="hero__text">
+            <h1 id="heroTitle">日程状态</h1>
+          </div>
+          <div class="hero__actions">
+            <span class="pill pill--warn" id="dirtyPill" role="status" hidden>有未保存修改</span>
+            <button class="btn btn--primary" type="button" id="editBtn" disabled>编辑</button>
+            <button class="btn btn--ghost" type="button" id="cancelBtn" hidden>取消</button>
+            <button class="btn btn--primary" type="button" id="saveBtn" hidden>保存</button>
+            <button class="btn btn--ghost" type="button" id="doneBtn" hidden>完成</button>
+            <button class="btn btn--ghost" type="button" id="refreshBtn">刷新</button>
+          </div>
+        </header>
+        <div class="alert alert--error" id="globalError" role="alert" hidden></div>
+
+        <section id="scheduleSection" aria-label="日程状态">
+          <div class="controlbar" id="controlbar">
+            <div class="segmented" id="modeSwitch" role="group" aria-label="视角">
+              <button class="segmented__item is-active" type="button" data-mode="default" aria-pressed="true">当前</button>
+              <button class="segmented__item" type="button" data-mode="full" aria-pressed="false">全量</button>
+            </div>
+
+            <div class="segmented" id="tabSwitch" role="group" aria-label="内容">
+              <button class="segmented__item is-active" type="button" data-tab="schedule" aria-pressed="true">日程</button>
+              <button class="segmented__item" type="button" data-tab="plans" aria-pressed="false">规划</button>
+              <button class="segmented__item" type="button" data-tab="weather" aria-pressed="false">天气</button>
+            </div>
+
+            <div class="controlbar__spacer"></div>
+
+            <div class="date-cluster">
+              <button class="icon-btn" type="button" id="prevBtn" title="前一天" aria-label="前一天">‹</button>
+              <div class="date-field">
+                <button class="date-btn" type="button" id="dateBtn" aria-haspopup="dialog" aria-expanded="false">
+                  <span id="dateLabel">—</span>
+                  <span class="date-btn__icon" aria-hidden="true">
+                    <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+                      <rect x="3.5" y="5" width="17" height="15.5" rx="2.5" />
+                      <path d="M8 3.5v3M16 3.5v3M3.5 10h17" />
+                    </svg>
+                  </span>
+                </button>
+                <div class="calendar" id="calendar" role="dialog" aria-label="选择日期" hidden>
+                  <div class="cal__head">
+                    <button class="icon-btn icon-btn--sm" type="button" data-cal="prev" aria-label="上个月">‹</button>
+                    <span class="cal__title" id="calTitle">—</span>
+                    <button class="icon-btn icon-btn--sm" type="button" data-cal="next" aria-label="下个月">›</button>
+                  </div>
+                  <div class="cal__weekdays" aria-hidden="true">
+                    <span>一</span><span>二</span><span>三</span><span>四</span><span>五</span><span>六</span><span>日</span>
+                  </div>
+                  <div class="cal__grid" id="calGrid"></div>
+                  <div class="cal__legend">
+                    <span>有日程</span>
+                    <span><i class="dot dot--ring"></i>今天</span>
+                    <span><i class="dot dot--muted"></i>无记录</span>
+                  </div>
+                </div>
+              </div>
+              <button class="icon-btn" type="button" id="nextBtn" title="后一天" aria-label="后一天">›</button>
+              <button class="btn btn--ghost btn--sm" type="button" id="todayBtn">今天</button>
+            </div>
+          </div>
+
+          <div class="loading" id="loadingState" hidden>
+            <span class="spinner" aria-hidden="true"></span>
+            <span>正在读取…</span>
+          </div>
+
+          <section class="tab-panel" id="schedulePanel" aria-label="日程"></section>
+          <section class="tab-panel" id="plansPanel" aria-label="规划" hidden></section>
+          <section class="tab-panel" id="weatherPanel" aria-label="天气" hidden></section>
+        </section>
+
+        <section id="customSection" aria-label="生成定制" hidden>
+          <form class="panel panel--pad custom-form" id="customForm">
+            <div class="panel__head">
+              <div>
+                <h2>让每天的生成更贴近你的习惯</h2>
+              </div>
+            </div>
+
+            <p class="hint">留空表示不额外约束。</p>
+
+            <div class="form-grid">
+              <label class="field field--small">
+                <span>作息与固定安排</span>
+                <textarea id="routineInput" name="routine_skeleton" rows="8" placeholder="例如：工作日 7:30 起床，23:30 前睡觉；周三晚上固定健身。"></textarea>
+                <small class="meta" id="routineCount"></small>
+              </label>
+              <label class="field field--small">
+                <span>风格偏好</span>
+                <textarea id="stylePreferencesInput" name="style_preferences" rows="8" placeholder="例如：说话简洁，喜欢科幻与独立音乐；不主动提及身体不适。"></textarea>
+                <small class="meta" id="styleCount"></small>
+              </label>
+            </div>
+          </form>
+        </section>
+        <section id="settingsSection" aria-label="配置" hidden>
+          <form id="settingsForm" hidden>
+            <section class="panel panel--pad">
+              <div class="panel__head">
+                <h2><span class="settings-icon"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 8a4 4 0 1 1-8 0 4 4 0 1 1 8 0M2 20v-1a6 5 0 0 1 6-5h4a6 5 0 0 1 6 5v1M17 4a4 4 0 0 1 0 8m2 3q3 1 3 5" /></svg></span>会话名单</h2>
+                <div class="segmented" id="sessionModes" role="group" aria-label="会话名单模式"></div>
+              </div>
+              <fieldset id="sessionEditor">
+                <div class="session-add field">
+                  <input id="sessionInput" type="text" aria-label="会话标识" placeholder="输入 UMO（可发 /sid 获取），支持换行粘贴" />
+                  <button id="addSession" class="btn btn--ghost" type="button">添加</button>
+                </div>
+                <div class="chips" id="sessionList"></div>
+              </fieldset>
+            </section>
+            <section class="panel panel--pad">
+              <div class="panel__head">
+                <h2><span class="settings-icon"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 11a9 9 0 1 1 2 7M3 5v6h6m3-4v5l3 2" /></svg></span>历史日程</h2>
+              </div>
+              <div class="form-grid">
+                <div class="settings-field">
+                  <label for="referenceDays">参考天数</label>
+                  <div class="settings-line">
+                    <input id="referenceDays" type="range" min="0" step="1" />
+                    <output for="referenceDays" id="dayCount"></output>
+                  </div>
+                </div>
+                <div class="settings-field">
+                  <div class="settings-line">
+                    <label for="retentionDays">保存天数</label>
+                    <label class="switch">永久保留
+                      <input id="permanent" type="checkbox" role="switch" />
+                      <span class="switch__track"></span>
+                    </label>
+                  </div>
+                  <div id="retentionRow" class="settings-line field">
+                    <input id="retentionDays" type="number" min="0" step="1" required />
+                    <span>天</span>
+                  </div>
+                  <small class="settings-note" id="retentionHint" hidden></small>
+                </div>
+              </div>
+            </section>
+            <section class="panel panel--pad">
+              <div class="panel__head">
+                <h2><span class="settings-icon"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 15a3 3 0 0 1-3 3H9l-6 4V6a3 3 0 0 1 3-3h11a3 3 0 0 1 3 3Zm-13-7h9m-9 5h5" /></svg></span>状态注入</h2>
+                <div class="segmented" id="injectionModes" role="group" aria-label="状态注入方式"></div>
+              </div>
+              <div class="settings-field">
+                <span>时间范围</span>
+                <div id="timeScopes" role="radiogroup" aria-label="注入时间范围"></div>
+              </div>
+              <div class="settings-field">
+                <div class="settings-line">
+                  <span>内容范围</span>
+                  <div class="panel__actions">
+                    <button class="text-btn" id="selectAll" type="button">全选</button>
+                    <button class="text-btn" id="clearAll" type="button">清空</button>
+                  </div>
+                </div>
+                <div id="contentFields" class="chips" role="group" aria-label="注入内容范围"></div>
+              </div>
+            </section>
+            <section class="panel panel--pad" id="weatherPolicy">
+              <div class="panel__head">
+                <h2><span class="settings-icon"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 20a4 4 0 0 1 0-8 6 6 0 0 1 11-2 5 5 0 1 1 1 10ZM13 5a4 4 0 0 1 7 3M16 1v1m6 1-1 1M9 3l1 1" /></svg></span>天气策略</h2>
+                <div class="segmented" id="weatherModes" role="group" aria-label="天气模式"></div>
+              </div>
+              <div class="form-grid">
+                <div class="settings-field">
+                  <label for="weatherPlace">地点</label>
+                  <div class="field"><input id="weatherPlace" placeholder="例如：重庆、东京、伦敦" aria-describedby="placeError" /></div>
+                  <small id="placeError" hidden>请输入地点。</small>
+                </div>
+                <div class="settings-field">
+                  <span>获取失败时</span>
+                  <div class="segmented" id="fallbackPolicies" role="group" aria-label="获取失败时"></div>
+                </div>
+              </div>
+            </section>
+          </form>
+        </section>
+      </main>
+    </div>
+
+    <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
+
+    <div class="modal" id="confirmDialog" role="dialog" aria-modal="true" aria-labelledby="confirmTitle" hidden>
+      <div class="modal__backdrop" data-modal="backdrop"></div>
+      <div class="modal__card">
+        <h3 id="confirmTitle">请确认</h3>
+        <p id="confirmMessage"></p>
+        <div class="modal__actions">
+          <button class="btn btn--ghost" type="button" id="confirmCancel">取消</button>
+          <button class="btn btn--primary" type="button" id="confirmOk">确定</button>
+        </div>
+      </div>
+    </div>
+
+    <script type="module" src="./app.js"></script>
+  </body>
+</html>

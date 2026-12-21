@@ -208,3 +208,6 @@ __marimo__/
 
 # UV
 uv.lock
+
+# back up
+_back_up/

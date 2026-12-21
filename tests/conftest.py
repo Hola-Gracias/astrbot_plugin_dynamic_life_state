@@ -10,44 +10,41 @@ from astrbot_plugin_dynamic_life_state.utils.time_slot import CHINA_TIMEZONE
 
 
 @pytest.fixture
-def day_payload():
+def day():
     return {
         "date": "2026-11-27",
-        "schedule_summary": "实验摘要",
-        "style_summary": "风格摘要",
+        "schedule_summary": "复习日",
+        "style_summary": "休闲风",
         "timeline": [
-            {
-                "start": s,
-                "end": e,
-                "schedule": job,
-                "outfit": "针织衫",
-                "mood": "专注",
-                "location": "实验室",
-                "note": "备忘",
-            }
-            for s, e, job in (
-                ("06:00", "08:00", "早餐"),
-                ("09:00", "11:00", "实验"),
-                ("14:00", "17:00", "记录"),
-            )
+            dict(start="00:00", end="08:00", schedule="睡觉", outfit="睡衣"),
+            dict(
+                start="09:00",
+                end="12:00",
+                schedule="复习",
+                outfit="毛衣",
+                location="书房",
+                mood="专注",
+                note="错题集",
+            ),
+            dict(start="12:00", end="24:00", schedule="休息", outfit="家居服"),
         ],
     }
 
 
 @pytest.fixture
-def service(tmp_path, day_payload):
+async def service(tmp_path, day):
+    now = datetime(2026, 11, 27, 9, 0, tzinfo=CHINA_TIMEZONE)
+    clock = SimpleNamespace(value=now, now=lambda: clock.value)
     ports = SimpleNamespace(
-        complete=AsyncMock(return_value=json.dumps(day_payload)),
-        persona=AsyncMock(return_value="角色设定"),
+        save_config=Mock(),
+        complete=AsyncMock(return_value=json.dumps(day)),
+        persona=AsyncMock(return_value="人设正文"),
     )
-    clock = Mock()
-    clock.now.return_value = datetime(2026, 11, 27, 9, 20, tzinfo=CHINA_TIMEZONE)
-    service = LifeStateService(
-        tmp_path,
-        {"session_list_mode": "none"},
-        ports,
-        clock,
-        logging.getLogger("dls-test"),
+    app = LifeStateService(
+        tmp_path, {"session_list_mode": "none"}, ports, clock, logging.getLogger("dls")
     )
-    service.initialize()
-    return service
+    app.initialize()
+    try:
+        yield app
+    finally:
+        await app.close()
