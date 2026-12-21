@@ -1,23 +1,69 @@
+import { api } from "./api.js";
+import { app, dayPrefix, fieldVisible, text, weatherIcon } from "./state.js";
+import {
+  els, h, infoBox, panelHead, pill, showToast, updateEditActions,
+} from "./ui.js";
+
 /* 天气页签：8 时段阅读、编辑、保存与恢复自动。 */
 
-/* ------------------------------------------------------------------ */
-/* 天气页签                                                            */
-/* ------------------------------------------------------------------ */
+const SOURCE_LABELS = {
+  none: "无",
+  override: "手动覆写",
+  generated: "自动生成",
+  state: "当日快照",
+  forecast: "真实天气",
+};
 
-function renderWeatherPanel() {
+let weatherDraft = [];
+let forecastDraft = null;
+let baseWeather = "";
+let weatherInvalid = new Set();
+export let dirty = false;
+
+export function beginEdit() {
+  const payload = app.payload;
+  forecastDraft = { enabled: false, place: "", ...payload.weather_forecast };
+  weatherDraft = weatherDraftFrom(payload.weather_manual_draft || payload.weather);
+  baseWeather = weatherSignature(weatherDraft);
+  weatherInvalid = validateWeather();
+}
+
+export function discard() {
+  weatherDraft = [];
+  forecastDraft = null;
+  baseWeather = "";
+  weatherInvalid.clear();
+  dirty = false;
+}
+
+export function renderActions() {
+  const missingPlace = forecastDraft.enabled && !forecastDraft.place.trim();
+  updateEditActions(dirty, dirty && !weatherInvalid.size && !missingPlace);
+}
+
+export function render() {
   const panel = h("section", "panel panel--pad");
-  const fields = visibleFields();
-  const visible = app.mode === "full" || fields.has("weather");
+  const visible = fieldVisible("weather");
+  const headActions = [];
+  if (app.editing) {
+    headActions.push(weatherForecastToggle());
+    if (forecastDraft.enabled) {
+      headActions.push(weatherPlaceField());
+    }
+  } else {
+    if (app.mode === "full") {
+      headActions.push(pill("来源 · " + sourceLabel(), "muted"));
+    }
+    if (app.payload && app.payload.season) {
+      headActions.push(h("span", "season-badge", app.payload.season));
+    }
+  }
   panel.append(
     panelHead(
       null,
       dayPrefix() + " · 天气",
-      [
-        app.mode === "full" ? pill("来源 · " + sourceLabel(), "muted") : null,
-        app.payload && app.payload.season
-          ? h("span", "season-badge", app.payload.season)
-          : null,
-      ]
+      headActions,
+      app.editing ? [els.dirtyPill] : []
     )
   );
 
@@ -55,6 +101,10 @@ function renderWeatherPanel() {
   }
   panel.append(weatherTable(rows, false));
   return panel;
+}
+
+function sourceLabel() {
+  return SOURCE_LABELS[text(app.payload && app.payload.weather_source)] || "无";
 }
 
 function weatherTable(rows, editable) {
@@ -108,7 +158,7 @@ function weatherTable(rows, editable) {
       return;
     }
 
-    const draft = app.weatherDraft[index];
+    const draft = weatherDraft[index];
     const condition = document.createElement("select");
     for (const option of app.meta.weather_conditions) {
       const node = document.createElement("option");
@@ -187,9 +237,49 @@ function cellWrap(control) {
   return cell;
 }
 
+function weatherDraftFrom(rows) {
+  const map = new Map();
+  for (const row of Array.isArray(rows) ? rows : []) {
+    if (row && row.time) {
+      map.set(row.time, row);
+    }
+  }
+  return app.meta.natural_slots.map((slot) => {
+    const row = map.get(slot.name) || {};
+    const temp = Number(row.temperature);
+    const probability = Number(row.precipitation_probability);
+    return {
+      time: slot.name,
+      condition: text(row.condition) || "晴",
+      temperature: Number.isFinite(temp) ? Math.round(temp) : 20,
+      precipitation: text(row.precipitation) || "无",
+      precipitation_probability: Number.isFinite(probability)
+        ? Math.max(0, Math.min(100, Math.round(probability)))
+        : 0,
+      wind: text(row.wind),
+    };
+  });
+}
+
+function weatherSignature(rows) {
+  return JSON.stringify(
+    rows.map((row) => ({
+      time: row.time,
+      condition: row.condition,
+      temperature: text(row.temperature),
+      precipitation: row.precipitation,
+      precipitation_probability: text(row.precipitation_probability),
+      wind: row.wind,
+    }))
+  );
+}
+
 function validateWeather() {
   const invalid = new Set();
-  app.weatherDraft.forEach((row, index) => {
+  if (forecastDraft.enabled) {
+    return invalid;
+  }
+  weatherDraft.forEach((row, index) => {
     const rawTemperature = text(row.temperature).trim();
     const rawProbability = text(row.precipitation_probability).trim();
     const temperature = Number(rawTemperature);
@@ -218,10 +308,13 @@ function validateWeather() {
 }
 
 function touchWeather() {
-  app.weatherInvalid = validateWeather();
-  app.dirty = weatherSignature(app.weatherDraft) !== app.baseWeather;
+  weatherInvalid = validateWeather();
+  const saved = app.payload.weather_forecast;
+  dirty = forecastDraft.enabled !== saved.enabled ||
+    forecastDraft.place.trim() !== saved.place ||
+    (!forecastDraft.enabled && weatherSignature(weatherDraft) !== baseWeather);
   refreshWeatherErrors();
-  renderChrome();
+  renderActions();
 }
 
 function refreshWeatherErrors() {
@@ -231,13 +324,13 @@ function refreshWeatherErrors() {
   }
   wrap.querySelectorAll("tbody tr").forEach((row) => {
     const index = Number(row.dataset.index);
-    row.classList.toggle("is-invalid", app.weatherInvalid.has(index));
+    row.classList.toggle("is-invalid", weatherInvalid.has(index));
   });
   const note = els.weatherPanel.querySelector(".weather-error");
   if (note) {
-    const names = [...app.weatherInvalid]
+    const names = [...weatherInvalid]
       .map((index) => {
-        const row = app.weatherDraft[index];
+        const row = weatherDraft[index];
         return row ? row.time : "第 " + (index + 1) + " 时段";
       })
       .join("、");
@@ -246,8 +339,48 @@ function refreshWeatherErrors() {
   }
 }
 
+function weatherForecastToggle() {
+  const input = document.createElement("input");
+  input.type = "checkbox";
+  input.setAttribute("role", "switch");
+  input.checked = forecastDraft.enabled;
+  input.addEventListener("change", () => {
+    forecastDraft.enabled = input.checked;
+    touchWeather();
+    els.weatherPanel.replaceChildren(render());
+  });
+  const track = h("span", "switch__track");
+  const control = h("span", "switch");
+  control.append(input, track);
+  const toggle = h("label", "weather-forecast-toggle");
+  toggle.append(control, h("span", "weather-forecast-toggle__label", "真实天气"));
+  return toggle;
+}
+
+function weatherPlaceField() {
+  const field = h("label", "weather-place");
+  const place = document.createElement("input");
+  place.type = "text";
+  place.maxLength = 80;
+  place.placeholder = "例如：上海";
+  place.value = forecastDraft.place;
+  place.addEventListener("input", () => {
+    forecastDraft.place = place.value;
+    touchWeather();
+  });
+  field.append(h("span", "weather-place__label", "地点"), place);
+  return field;
+}
+
 function renderWeatherEditor() {
   const wrap = h("div", "weather-editor");
+  if (forecastDraft.enabled) {
+    wrap.append(h("p", "hint", "支持中国大陆地点。当天没有预报或地点变更时，保存后获取预报。手动预设优先。"));
+    if (app.payload.weather_source === "forecast") {
+      wrap.append(weatherTable(app.payload.weather, false));
+    }
+    return wrap;
+  }
   wrap.append(
     h(
       "p",
@@ -255,13 +388,13 @@ function renderWeatherEditor() {
       "8 个自然时段；气温 -50～60 ℃，降水概率 0～100%。"
     )
   );
-  wrap.append(weatherTable(app.weatherDraft, true));
+  wrap.append(weatherTable(weatherDraft, true));
   const note = h("p", "weather-error", "");
   note.hidden = true;
   wrap.append(note);
-  if (app.weatherInvalid.size) {
-    const names = [...app.weatherInvalid]
-      .map((index) => app.weatherDraft[index] && app.weatherDraft[index].time)
+  if (weatherInvalid.size) {
+    const names = [...weatherInvalid]
+      .map((index) => weatherDraft[index] && weatherDraft[index].time)
       .filter(Boolean)
       .join("、");
     note.textContent = "请检查这些时段的气温、概率或天气：" + names;
@@ -270,83 +403,28 @@ function renderWeatherEditor() {
   return wrap;
 }
 
-async function saveWeather() {
-  if (app.saving || !app.payload) {
-    return;
-  }
+export function save() {
   if (!app.payload.weather_editable) {
     showToast("当前天气不可编辑。", true);
     return;
   }
-  app.weatherInvalid = validateWeather();
-  if (app.weatherInvalid.size) {
+  weatherInvalid = validateWeather();
+  if (weatherInvalid.size) {
     refreshWeatherErrors();
-    renderChrome();
+    renderActions();
     showToast("存在无效的天气输入，请检查气温与降水概率。", true);
     return;
   }
-  const rows = app.weatherDraft.map((row) => ({
-    time: row.time,
-    condition: row.condition,
-    temperature: Number(row.temperature),
-    precipitation: row.precipitation,
-    precipitation_probability: Number(row.precipitation_probability),
-    wind: text(row.wind).trim(),
-  }));
-  app.saving = true;
-  showError("");
-  renderChrome();
-  try {
-    const result = await bridge.apiPost("schedule/weather/save", {
-      date: app.date,
-      weather: rows,
-    });
-    app.saving = false;
-    exitEditing();
-    await load(app.date);
-    showToast((result && result.message) || "天气已保存。");
-  } catch (error) {
-    app.saving = false;
-    showError(explainErrorMessage(error && error.message));
-    showToast("天气保存失败。", true);
-    renderChrome();
+  const data = { date: app.date, forecast: forecastDraft };
+  if (!forecastDraft.enabled && weatherSignature(weatherDraft) !== baseWeather) {
+    data.weather = weatherDraft.map((row) => ({
+      time: row.time,
+      condition: row.condition,
+      temperature: Number(row.temperature),
+      precipitation: row.precipitation,
+      precipitation_probability: Number(row.precipitation_probability),
+      wind: text(row.wind).trim(),
+    }));
   }
-}
-
-async function resetWeather() {
-  if (app.saving || !app.editing || app.tab !== "weather") {
-    return;
-  }
-  if (
-    !(await askConfirm("恢复为自动生成的天气？手动覆写将被清除。", "恢复自动"))
-  ) {
-    return;
-  }
-  app.saving = true;
-  showError("");
-  renderChrome();
-  try {
-    const result = await bridge.apiPost("schedule/weather/reset", {
-      date: app.date,
-    });
-    app.payload = result;
-    app.weatherDraft = weatherDraftFrom(result.weather);
-    app.baseWeather = weatherSignature(app.weatherDraft);
-    app.weatherInvalid = new Set();
-    app.dirty = false;
-    try {
-      app.botView = await bridge.apiGet("schedule/bot_view", {
-        date: app.date,
-      });
-    } catch (error) {
-      app.botView = { ...(app.botView || {}), ...(result.bot_view || {}) };
-    }
-    showToast((result && result.message) || "已恢复自动生成。");
-  } catch (error) {
-    showError(explainErrorMessage(error && error.message));
-    showToast("恢复自动失败。", true);
-  } finally {
-    app.saving = false;
-    renderAll();
-  }
+  return api.saveWeather(data);
 }

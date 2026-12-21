@@ -4,7 +4,7 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>生活状态管理</title>
-    <link rel="stylesheet" href="style.css" />
+    <link rel="stylesheet" href="./style.css" />
   </head>
   <body>
     <div class="page">
@@ -96,13 +96,10 @@
                 <button class="btn btn--primary btn--sm" type="button" id="saveBtn">保存</button>
                 <button class="btn btn--ghost btn--sm" type="button" id="cancelBtn">取消</button>
               </div>
-              <button class="btn btn--ghost btn--sm" type="button" id="resetAutoBtn" hidden>恢复自动</button>
             </div>
           </div>
 
-          <div class="status-line" id="statusLine" hidden>
-            <span class="pill pill--warn" id="dirtyPill" hidden>有未保存修改</span>
-          </div>
+          <span class="pill pill--warn" id="dirtyPill" hidden>有未保存修改</span>
 
           <div class="alert alert--error" id="globalError" hidden></div>
 
@@ -163,10 +160,6 @@
       </div>
     </div>
 
-    <script src="core.js"></script>
-    <script src="schedule.js"></script>
-    <script src="weather.js"></script>
-    <script src="plans.js"></script>
-    <script src="app.js"></script>
+    <script type="module" src="./app.js"></script>
   </body>
 </html>

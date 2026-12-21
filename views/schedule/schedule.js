@@ -1,18 +1,53 @@
+import { api } from "./api.js";
+import { app, dayPrefix, pad2, text, weatherIcon } from "./state.js";
+import {
+  button, els, fieldWrap, h, infoBox, panelHead, pill, showToast, updateEditActions,
+} from "./ui.js";
+
 /* 日程页签：默认/全量阅读态与编辑态。 */
 
-/* 日程页签                                                            */
-/* ------------------------------------------------------------------ */
+const DAILY_ROWS = [
+  [
+    ["season", "季节"],
+    ["holiday", "节日"],
+    ["weather_summary", "天气概况"],
+  ],
+  [
+    ["schedule_summary", "日程概况"],
+    ["style_summary", "穿搭风格"],
+  ],
+];
 
-function renderSchedulePanel() {
+const CLOCK_RE = /^(?:[01][0-9]|2[0-3]):[0-5][0-9]$/;
+
+let draft = null;
+let baseDraft = "";
+let invalid = new Map();
+let scheduleError = "";
+export let dirty = false;
+
+export function render() {
   if (app.editing) {
-    els.schedulePanel.replaceChildren(renderScheduleEditor());
-    return;
+    return renderScheduleEditor();
   }
-  if (app.mode === "full") {
-    els.schedulePanel.replaceChildren(renderScheduleFull());
-  } else {
-    els.schedulePanel.replaceChildren(renderScheduleDefault());
-  }
+  return app.mode === "full" ? renderScheduleFull() : renderScheduleDefault();
+}
+
+export function beginEdit() {
+  draft = normalizeDraft(app.payload.state);
+  baseDraft = JSON.stringify(draft);
+}
+
+export function discard() {
+  draft = null;
+  baseDraft = "";
+  invalid.clear();
+  scheduleError = "";
+  dirty = false;
+}
+
+export function renderActions() {
+  updateEditActions(dirty, dirty && !invalid.size && !scheduleError);
 }
 
 function dayScheduleTitle() {
@@ -65,16 +100,7 @@ function renderScheduleDefault() {
       continue;
     }
     hasDaily = true;
-    panel.append(
-      dailyGrid(
-        items,
-        items.length === 3
-          ? "daily-grid--three"
-          : items.length === 2
-            ? "daily-grid--two"
-            : ""
-      )
-    );
+    panel.append(dailyGrid(items));
   }
   if (!hasDaily) {
     panel.append(infoBox("当前配置对 Bot 隐藏了全部日级概况。"));
@@ -116,25 +142,9 @@ function renderScheduleFull() {
   );
 
   const plans = Array.isArray(state.active_plans) ? state.active_plans : [];
-  panel.append(
-    dailyGrid(
-      [
-        ["季节", state.season],
-        ["节日", state.holiday],
-        ["天气概况", state.weather_summary],
-      ],
-      "daily-grid--three"
-    )
-  );
-  panel.append(
-    dailyGrid(
-      [
-        ["日程概况", state.schedule_summary],
-        ["穿搭风格", state.style_summary],
-      ],
-      "daily-grid--two"
-    )
-  );
+  for (const row of DAILY_ROWS) {
+    panel.append(dailyGrid(row.map(([key, label]) => [label, state[key]])));
+  }
   if (plans.length) {
     const planTags = h("div", "chips");
     for (const plan of plans) {
@@ -157,12 +167,240 @@ function renderScheduleFull() {
   return panel;
 }
 
+function scheduleStatus() {
+  if (app.loading) {
+    return { label: "读取中…", tone: "muted" };
+  }
+  if (!app.payload) {
+    return { label: "读取失败", tone: "danger" };
+  }
+  if (app.payload.generating) {
+    return { label: "正在生成…", tone: "warn" };
+  }
+  if (app.payload.is_tomorrow) {
+    return { label: "明天 · 尚未生成", tone: "warn" };
+  }
+  if (app.payload.is_today) {
+    if (app.payload.state) {
+      const editable = Boolean(app.payload.editable);
+      return {
+        label: "今天 · " + (editable ? "可编辑" : "只读"),
+        tone: editable ? "ok" : "warn",
+      };
+    }
+    return { label: "今日尚未生成", tone: "muted" };
+  }
+  if (app.payload.is_history) {
+    return { label: "历史 · 只读", tone: "muted" };
+  }
+  return { label: "未知日期", tone: "muted" };
+}
+
+function emptyCard(mark, title, desc) {
+  const wrap = h("div", "panel empty");
+  wrap.append(h("span", "empty__mark", mark), h("h2", "", title));
+  if (desc) {
+    wrap.append(h("p", "", desc));
+  }
+  return wrap;
+}
+
+function sectionTitle(title, meta) {
+  const row = h("div", "section-title");
+  row.append(h("h3", "", title));
+  if (meta) {
+    row.append(h("span", "meta", meta));
+  }
+  return row;
+}
+
+function dailyGrid(items) {
+  const grid = h("div", "daily-grid");
+  if (items.length === 3) {
+    grid.classList.add("daily-grid--three");
+  } else if (items.length === 2) {
+    grid.classList.add("daily-grid--two");
+  }
+  for (const [label, value] of items) {
+    const cell = h("div", "daily-cell");
+    cell.append(
+      h("span", "daily-cell__label", label),
+      h("p", "daily-cell__value", text(value) || "无")
+    );
+    grid.append(cell);
+  }
+  return grid;
+}
+
+function tag(label, value) {
+  const node = h("span", "tag");
+  node.append(h("span", "tag__label", label), h("span", "tag__value", text(value)));
+  return node;
+}
+
+function weatherTag(weather) {
+  const node = h("span", "slice__weather");
+  const icon = weather.icon || weatherIcon(weather.condition);
+  const bits = [icon, text(weather.condition) || "未知"];
+  if (weather.temperature !== undefined && weather.temperature !== null) {
+    bits.push(text(weather.temperature) + "℃");
+  }
+  if (weather.precipitation && weather.precipitation !== "无") {
+    bits.push(text(weather.precipitation));
+  }
+  node.textContent = bits.join(" ");
+  return node;
+}
+
+function sliceCard(row, options) {
+  const opts = options || {};
+  const card = h("article", "slice" + (row.is_current ? " is-current" : ""));
+  const head = h("div", "slice__head");
+  head.append(h("span", "slice__time", text(row.start) + " — " + text(row.end)));
+  const slot = text(row.natural_slot) || slotNameFor(row);
+  if (opts.showSlot !== false && slot) {
+    head.append(h("span", "slice__slot", slot));
+  }
+  if (row.is_idle) {
+    head.append(h("span", "badge badge--ghost", "空闲"));
+  }
+  card.append(head);
+  card.append(h("p", "slice__schedule", text(row.schedule) || "（无描述）"));
+  const meta = h("div", "slice__meta");
+  if (row.outfit) {
+    meta.append(tag("穿搭", row.outfit));
+  }
+  for (const field of (app.meta && app.meta.optional_fields) || []) {
+    if (row[field.key]) {
+      meta.append(tag(field.label, row[field.key]));
+    }
+  }
+  if (row.weather) {
+    meta.append(weatherTag(row.weather));
+  }
+  if (meta.childElementCount) {
+    card.append(meta);
+  }
+  return card;
+}
+
+function sliceList(rows, options) {
+  const wrap = h("div", "slice-list");
+  for (const row of rows) {
+    wrap.append(sliceCard(row, options));
+  }
+  return wrap;
+}
+
+function rawPreview(value) {
+  const details = h("details", "raw-preview");
+  details.append(h("summary", "", "查看原始 <life_state> 注入文本"));
+  const pre = h("pre", "");
+  pre.textContent = text(value) || "（当前没有注入文本）";
+  details.append(pre);
+  return details;
+}
+
+function minutesToClock(minutes) {
+  if (minutes >= 1440) {
+    return "24:00";
+  }
+  return pad2(Math.floor(minutes / 60)) + ":" + pad2(minutes % 60);
+}
+
+function intervalFor(entry) {
+  if (!entry || !CLOCK_RE.test(text(entry.start))) {
+    return null;
+  }
+  const start = Number(entry.start.slice(0, 2)) * 60 + Number(entry.start.slice(3));
+  if (text(entry.end) === "24:00") {
+    return [start, 1440];
+  }
+  if (!CLOCK_RE.test(text(entry.end))) {
+    return null;
+  }
+  const end = Number(entry.end.slice(0, 2)) * 60 + Number(entry.end.slice(3));
+  return end > start ? [start, end] : null;
+}
+
+function slotNameFor(entry) {
+  if (!app.meta) {
+    return "";
+  }
+  const bounds = intervalFor(entry);
+  if (!bounds) {
+    return "";
+  }
+  let label = "";
+  let best = 0;
+  for (const slot of app.meta.natural_slots) {
+    const overlap =
+      Math.min(bounds[1], slot.end_minute) - Math.max(bounds[0], slot.start_minute);
+    if (overlap > best) {
+      label = slot.name;
+      best = overlap;
+    }
+  }
+  return label;
+}
+
+function normalizeClock(value, allowEnd) {
+  const raw = text(value).trim();
+  if (allowEnd && raw === "24:00") {
+    return raw;
+  }
+  let match = /^(\d{1,2}):(\d{2})$/.exec(raw);
+  if (!match) {
+    match = /^(\d{3,4})$/.exec(raw);
+    if (match) {
+      const digits = match[1].padStart(4, "0");
+      match = [match[0], digits.slice(0, 2), digits.slice(2)];
+    }
+  }
+  if (!match) {
+    return "";
+  }
+  const hours = Number(match[1]);
+  const mins = Number(match[2]);
+  if (hours > 23 || mins > 59) {
+    return "";
+  }
+  return pad2(hours) + ":" + pad2(mins);
+}
+
+function normalizeDraft(source) {
+  const timeline = Array.isArray(source && source.timeline)
+    ? source.timeline.map((item) => {
+        const entry = {
+          start: text(item.start),
+          end: text(item.end),
+          schedule: text(item.schedule),
+          outfit: text(item.outfit),
+        };
+        for (const field of (app.meta && app.meta.optional_fields) || []) {
+          entry[field.key] = text(item[field.key]);
+        }
+        return entry;
+      })
+    : [];
+  return {
+    date: text(source && source.date),
+    holiday: text(source && source.holiday) || "无",
+    schedule_summary: text(source && source.schedule_summary),
+    style_summary: text(source && source.style_summary),
+    weather_summary: text(source && source.weather_summary),
+    season: text(source && source.season),
+    generated_at: text(source && source.generated_at),
+    timeline,
+  };
+}
+
 function validateSchedule() {
   const errors = new Map();
-  if (!app.draft) {
+  if (!draft) {
     return { errors, error: "" };
   }
-  const rows = app.draft.timeline;
+  const rows = draft.timeline;
   if (!rows.length) {
     return { errors, error: "至少需要一个时段。" };
   }
@@ -196,11 +434,11 @@ function validateSchedule() {
 
 function touchSchedule() {
   const result = validateSchedule();
-  app.invalid = result.errors;
-  app.scheduleError = result.error;
-  app.dirty = Boolean(app.draft) && snapshot(app.draft) !== app.baseDraft;
+  invalid = result.errors;
+  scheduleError = result.error;
+  dirty = Boolean(draft) && JSON.stringify(draft) !== baseDraft;
   refreshScheduleErrors();
-  renderChrome();
+  renderActions();
 }
 
 function refreshScheduleErrors() {
@@ -210,7 +448,7 @@ function refreshScheduleErrors() {
   }
   form.querySelectorAll(".slot").forEach((card) => {
     const index = Number(card.dataset.index);
-    const message = app.invalid.get(index) || "";
+    const message = invalid.get(index) || "";
     card.classList.toggle("is-invalid", Boolean(message));
     const error = card.querySelector(".slot__error");
     if (error) {
@@ -219,24 +457,18 @@ function refreshScheduleErrors() {
     }
     const label = card.querySelector(".slot__slotname");
     if (label) {
-      const entry = app.draft && app.draft.timeline[index];
+      const entry = draft && draft.timeline[index];
       label.textContent = entry ? slotNameFor(entry) || "—" : "—";
     }
   });
   const global = form.querySelector(".editor-error");
   if (global) {
-    global.textContent = app.scheduleError;
-    global.hidden = !app.scheduleError;
+    global.textContent = scheduleError;
+    global.hidden = !scheduleError;
   }
 }
 
-function fieldWrap(label, control, extraClass) {
-  const wrap = h("label", "field" + (extraClass ? " " + extraClass : ""));
-  wrap.append(h("span", "", label), control);
-  return wrap;
-}
-
-function timeInput(entry, key, index) {
+function timeInput(entry, key) {
   const input = document.createElement("input");
   input.type = "text";
   input.inputMode = "numeric";
@@ -267,8 +499,8 @@ function timelineRow(entry, index, total) {
   const head = h("div", "slot__head");
   head.append(h("span", "slot__index", pad2(index + 1)));
 
-  const startField = fieldWrap("开始时间", timeInput(entry, "start", index), "slot__time");
-  const endField = fieldWrap("结束时间", timeInput(entry, "end", index), "slot__time");
+  const startField = fieldWrap("开始时间", timeInput(entry, "start"), "slot__time");
+  const endField = fieldWrap("结束时间", timeInput(entry, "end"), "slot__time");
   head.append(startField, h("span", "slot__dash", "—"), endField);
   head.append(h("span", "slot__slotname", slotNameFor(entry) || "—"));
 
@@ -331,7 +563,7 @@ function timelineRow(entry, index, total) {
 }
 
 function renderScheduleEditor() {
-  if (!app.draft) {
+  if (!draft) {
     return emptyCard("✏️", "没有可编辑的日程", "今天还没有生成生活状态快照。");
   }
   const form = document.createElement("form");
@@ -339,7 +571,7 @@ function renderScheduleEditor() {
   form.id = "scheduleForm";
 
   form.append(
-    panelHead(null, "编辑今天的日程", [pill("编辑中", "warn")])
+    panelHead(null, "编辑今天的日程", [pill("编辑中", "warn")], [els.dirtyPill])
   );
 
   const hint = h(
@@ -353,9 +585,9 @@ function renderScheduleEditor() {
   const holiday = document.createElement("input");
   holiday.type = "text";
   holiday.maxLength = app.meta.limits.short_text;
-  holiday.value = app.draft.holiday;
+  holiday.value = draft.holiday;
   holiday.addEventListener("input", () => {
-    app.draft.holiday = holiday.value;
+    draft.holiday = holiday.value;
     touchSchedule();
   });
   grid.append(fieldWrap("节日", holiday, "field--small"));
@@ -363,9 +595,9 @@ function renderScheduleEditor() {
   const summary = document.createElement("textarea");
   summary.rows = 2;
   summary.maxLength = app.meta.limits.long_text;
-  summary.value = app.draft.schedule_summary;
+  summary.value = draft.schedule_summary;
   summary.addEventListener("input", () => {
-    app.draft.schedule_summary = summary.value;
+    draft.schedule_summary = summary.value;
     touchSchedule();
   });
   grid.append(fieldWrap("今日概况", summary));
@@ -373,9 +605,9 @@ function renderScheduleEditor() {
   const style = document.createElement("textarea");
   style.rows = 2;
   style.maxLength = app.meta.limits.long_text;
-  style.value = app.draft.style_summary;
+  style.value = draft.style_summary;
   style.addEventListener("input", () => {
-    app.draft.style_summary = style.value;
+    draft.style_summary = style.value;
     touchSchedule();
   });
   grid.append(fieldWrap("穿搭风格", style));
@@ -386,35 +618,36 @@ function renderScheduleEditor() {
     button("添加时段", "btn btn--ghost btn--sm", addEntry),
     button("按时间排序", "btn btn--ghost btn--sm", sortEntries)
   );
-  form.append(sectionTitle("时间线", app.draft.timeline.length + " 段"), actions);
+  form.append(sectionTitle("时间线", draft.timeline.length + " 段"), actions);
 
   const list = h("div", "timeline");
-  app.draft.timeline.forEach((entry, index) => {
-    list.append(timelineRow(entry, index, app.draft.timeline.length));
+  draft.timeline.forEach((entry, index) => {
+    list.append(timelineRow(entry, index, draft.timeline.length));
   });
   form.append(list);
 
-  const error = h("p", "editor-error", app.scheduleError);
-  error.hidden = !app.scheduleError;
+  const error = h("p", "editor-error", scheduleError);
+  error.hidden = !scheduleError;
   form.append(error);
 
-  form.addEventListener("submit", (event) => {
-    event.preventDefault();
-    saveSchedule();
-  });
   return form;
 }
 
+function refreshTimeline() {
+  touchSchedule();
+  els.schedulePanel.replaceChildren(renderScheduleEditor());
+}
+
 function addEntry() {
-  if (!app.draft) {
+  if (!draft) {
     return;
   }
-  const last = app.draft.timeline[app.draft.timeline.length - 1];
+  const last = draft.timeline[draft.timeline.length - 1];
   const bounds = intervalFor(last);
   const startMinute = bounds ? bounds[1] : 8 * 60;
   const start = Math.min(startMinute, 23 * 60);
   const end = Math.min(start + 60, 24 * 60);
-  app.draft.timeline.push({
+  draft.timeline.push({
     start: minutesToClock(start),
     end: minutesToClock(end),
     schedule: "",
@@ -423,38 +656,35 @@ function addEntry() {
       (app.meta.optional_fields || []).map((field) => [field.key, ""])
     ),
   });
-  touchSchedule();
-  renderSection();
+  refreshTimeline();
 }
 
 function removeEntry(index) {
-  if (!app.draft) {
+  if (!draft) {
     return;
   }
-  app.draft.timeline.splice(index, 1);
-  touchSchedule();
-  renderSection();
+  draft.timeline.splice(index, 1);
+  refreshTimeline();
 }
 
 function moveEntry(index, delta) {
-  if (!app.draft) {
+  if (!draft) {
     return;
   }
   const target = index + delta;
-  if (target < 0 || target >= app.draft.timeline.length) {
+  if (target < 0 || target >= draft.timeline.length) {
     return;
   }
-  const [entry] = app.draft.timeline.splice(index, 1);
-  app.draft.timeline.splice(target, 0, entry);
-  touchSchedule();
-  renderSection();
+  const [entry] = draft.timeline.splice(index, 1);
+  draft.timeline.splice(target, 0, entry);
+  refreshTimeline();
 }
 
 function sortEntries() {
-  if (!app.draft) {
+  if (!draft) {
     return;
   }
-  app.draft.timeline.sort((left, right) => {
+  draft.timeline.sort((left, right) => {
     const a = intervalFor(left);
     const b = intervalFor(right);
     if (!a && !b) {
@@ -468,31 +698,27 @@ function sortEntries() {
     }
     return a[0] - b[0];
   });
-  touchSchedule();
-  renderSection();
+  refreshTimeline();
 }
 
-async function saveSchedule() {
-  if (app.saving || !app.payload) {
-    return;
-  }
+export function save() {
   if (!app.payload.editable) {
     showToast("当前日程不可编辑。", true);
     return;
   }
   const result = validateSchedule();
-  app.invalid = result.errors;
-  app.scheduleError = result.error;
+  invalid = result.errors;
+  scheduleError = result.error;
   if (result.errors.size || result.error) {
     refreshScheduleErrors();
-    renderChrome();
+    renderActions();
     showToast(
       result.error || result.errors.values().next().value,
       true
     );
     return;
   }
-  const timeline = app.draft.timeline.map((entry) => {
+  const timeline = draft.timeline.map((entry) => {
     const row = {
       start: entry.start.trim(),
       end: entry.end.trim(),
@@ -504,25 +730,11 @@ async function saveSchedule() {
     }
     return row;
   });
-  app.saving = true;
-  showError("");
-  renderChrome();
-  try {
-    const message = await bridge.apiPost("schedule/save", {
-      date: app.date,
-      holiday: app.draft.holiday,
-      schedule_summary: app.draft.schedule_summary,
-      style_summary: app.draft.style_summary,
-      timeline,
-    });
-    app.saving = false;
-    exitEditing();
-    await load(app.date);
-    showToast((message && message.message) || "日程已保存。");
-  } catch (error) {
-    app.saving = false;
-    showError(explainErrorMessage(error && error.message));
-    showToast("保存失败，请检查输入。", true);
-    renderChrome();
-  }
+  return api.saveSchedule({
+    date: app.date,
+    holiday: draft.holiday,
+    schedule_summary: draft.schedule_summary,
+    style_summary: draft.style_summary,
+    timeline,
+  });
 }
