@@ -115,6 +115,39 @@ async def test_bad_bridge_json_cannot_erase_settings_and_reload_keeps_new_routes
     assert not registry
 
 
+async def test_config_and_weather_routes_use_host_persistence_and_error_envelope(host):
+    plugin, request = host
+
+    class Config(dict):
+        save_config = Mock()
+
+    plugin.config = Config(timezone="America/New_York")
+    await plugin.initialize()
+    try:
+        trigger = plugin.scheduler.get_job("dynamic_life_state_daily").trigger
+        assert str(trigger.timezone) == "America/New_York"
+        assert plugin.service.clock.now().tzinfo == trigger.timezone
+        now = datetime(2026, 3, 8, 12, tzinfo=trigger.timezone)
+        assert trigger.get_next_fire_time(None, now) == now.replace(day=9, hour=0)
+        handlers = {
+            (methods[0], endpoint): handler
+            for _, handler, methods, endpoint in plugin.context.registered_web_apis
+        }
+        config = (await handlers["GET", "config/get"]()).body
+        assert "timezone" not in config
+        request.json.return_value = {**config, "history_retention_days": -1}
+        result = await handlers["POST", "config/save"]()
+        assert result.body["history_retention_days"] == -1
+        assert plugin.config["timezone"] == "America/New_York"
+        plugin.config.save_config.assert_called_once_with()
+        request.json.return_value = {}
+        denied = await handlers["POST", "schedule/weather/refresh"]()
+        assert denied.status_code == 200
+        assert denied.body == {"status": "error", "message": "当前未启用真实天气模式。"}
+    finally:
+        await plugin.terminate()
+
+
 async def test_gemini_override_is_temporary_and_hook_failure_is_isolated(host, service):
     plugin, _ = host
     plugin.service = service

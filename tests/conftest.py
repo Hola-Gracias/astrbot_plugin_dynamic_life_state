@@ -2,7 +2,7 @@ import json
 import logging
 from datetime import datetime
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from astrbot_plugin_dynamic_life_state.core.service import LifeStateService
@@ -36,6 +36,7 @@ async def service(tmp_path, day):
     now = datetime(2026, 11, 27, 9, 0, tzinfo=CHINA_TIMEZONE)
     clock = SimpleNamespace(value=now, now=lambda: clock.value)
     ports = SimpleNamespace(
+        save_config=Mock(),
         complete=AsyncMock(return_value=json.dumps(day)),
         persona=AsyncMock(return_value="人设正文"),
     )

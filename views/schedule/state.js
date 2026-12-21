@@ -95,7 +95,7 @@ export function weatherIcon(condition) {
       }
     }
   }
-  return "🌡️";
+  return app.meta?.weather_default_icon || "";
 }
 
 export function text(value) {

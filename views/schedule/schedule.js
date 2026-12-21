@@ -245,7 +245,7 @@ function weatherTag(weather) {
   if (weather.temperature !== undefined && weather.temperature !== null) {
     bits.push(text(weather.temperature) + "℃");
   }
-  if (weather.precipitation && weather.precipitation !== "无") {
+  if (weather.precipitation && weather.precipitation !== app.meta.weather_default.precipitation) {
     bits.push(text(weather.precipitation));
   }
   node.textContent = bits.join(" ");
@@ -571,7 +571,7 @@ function renderScheduleEditor() {
   form.id = "scheduleForm";
 
   form.append(
-    panelHead(null, "编辑今天的日程", [pill("编辑中", "warn")], [els.dirtyPill])
+    panelHead(null, "编辑今天的日程")
   );
 
   const hint = h(

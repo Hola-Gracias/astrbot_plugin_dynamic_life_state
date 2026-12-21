@@ -10,12 +10,13 @@ import {
 let planList = { active: [], archived: [] };
 let planForm = null;
 let planError = "";
-let planSaving = false;
+let renderChrome;
 let archiveOpen = false;
 let reloadDay;
 export let dirty = false;
 
-export async function beginEdit(reload) {
+export async function beginEdit(reload, updateChrome) {
+  renderChrome = updateChrome;
   reloadDay = reload;
   await readPlans();
 }
@@ -27,7 +28,8 @@ export function discard() {
 }
 
 export function renderActions() {
-  updateEditActions(dirty, true);
+  els.saveBtn.hidden = !planForm || (!dirty && planForm.mode !== "restore");
+  updateEditActions(dirty, !app.saving);
 }
 
 function refreshEditor() {
@@ -211,8 +213,8 @@ function renderPlansEditor() {
   panel.append(
     panelHead(null, "规划管理", [
       pill(planList.active.length + " / " + app.meta.limits.active_plans + " 条", "muted"),
-      button("新建规划", "btn btn--primary btn--sm", newPlan),
-    ], [els.dirtyPill])
+      planForm ? null : button("新建规划", "btn btn--primary btn--sm", newPlan),
+    ])
   );
   panel.append(
     h(
@@ -224,6 +226,7 @@ function renderPlansEditor() {
 
   if (planForm) {
     panel.append(renderPlanForm(planForm));
+    return panel;
   }
 
   if (!planList.active.length) {
@@ -317,11 +320,6 @@ function renderPlanForm(draft) {
 
   const actions = h("div", "panel__actions");
   actions.append(
-    button(
-      restoring ? "确认恢复" : "保存规划",
-      "btn btn--primary btn--sm",
-      () => submitPlanForm()
-    ),
     button("取消", "btn btn--ghost btn--sm", closePlanForm)
   );
   form.append(actions);
@@ -407,7 +405,7 @@ function validatePlanForm() {
 }
 
 async function submitPlanForm() {
-  if (!planForm || planSaving) {
+  if (!planForm || app.saving) {
     return false;
   }
   const error = validatePlanForm();
@@ -438,10 +436,11 @@ async function submitPlanForm() {
 }
 
 async function planAction(request, body, successMessage, submitting = false) {
-  if (planSaving) {
+  if (app.saving) {
     return false;
   }
-  planSaving = true;
+  app.saving = true;
+  renderChrome();
   showError("");
   try {
     const result = await request(body);
@@ -462,13 +461,14 @@ async function planAction(request, body, successMessage, submitting = false) {
     refreshEditor();
     return false;
   } finally {
-    planSaving = false;
+    app.saving = false;
+    renderChrome();
   }
 }
 
 export async function save() {
-  if (planSaving) {
+  if (app.saving) {
     return false;
   }
-  return !planForm || submitPlanForm();
+  return submitPlanForm();
 }

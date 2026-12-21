@@ -5,7 +5,15 @@ from datetime import date, datetime
 from typing import Protocol, TypeVar
 from zoneinfo import ZoneInfo
 
-CHINA_TIMEZONE = ZoneInfo("Asia/Shanghai")
+DEFAULT_TIMEZONE = "Asia/Shanghai"
+SUPPORTED_TIMEZONES = {
+    DEFAULT_TIMEZONE: "中国标准时间（UTC+8）",
+    "Asia/Tokyo": "日本标准时间（UTC+9）",
+    "Europe/London": "英国时间（UTC+0/+1）",
+    "America/New_York": "美国东部时间（UTC-5/-4）",
+    "America/Los_Angeles": "美国太平洋时间（UTC-8/-7）",
+}
+CHINA_TIMEZONE = ZoneInfo(DEFAULT_TIMEZONE)
 NATURAL_SLOT_RANGES = {
     "凌晨": (0, 360),
     "早上": (360, 540),
@@ -18,15 +26,24 @@ NATURAL_SLOT_RANGES = {
 }
 
 
+def resolve_timezone(name: object) -> tuple[str, ZoneInfo]:
+    if isinstance(name, str) and name in SUPPORTED_TIMEZONES:
+        return name, ZoneInfo(name)
+    return DEFAULT_TIMEZONE, CHINA_TIMEZONE
+
+
 class Clock(Protocol):
     def now(self) -> datetime:
-        """Return the aware local time in Asia/Shanghai."""
+        """Return the aware local time in the configured zone."""
         ...
 
 
+@dataclass
 class SystemClock:
+    tz: ZoneInfo = CHINA_TIMEZONE
+
     def now(self) -> datetime:
-        return datetime.now(CHINA_TIMEZONE)
+        return datetime.now(self.tz)
 
 
 class ClockRange(Protocol):

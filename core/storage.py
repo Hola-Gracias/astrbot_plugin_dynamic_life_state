@@ -7,7 +7,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from ..utils.io import open_database
-from ..utils.time_slot import iso_date
+from ..utils.time_slot import Clock, SystemClock, iso_date
 from .models import (
     LIMITS,
     MAX_ACTIVE_PLANS,
@@ -21,6 +21,7 @@ from .models import (
     Schedule,
     TimelineEntry,
     WeatherSlot,
+    normalize_forecast_settings,
 )
 
 
@@ -52,7 +53,8 @@ def _decode_day(row: sqlite3.Row) -> DailyState:
 
 
 class StateStore:
-    def __init__(self, directory: Path):
+    def __init__(self, directory: Path, clock: Clock | None = None):
+        self.clock = clock or SystemClock()
         self.path = directory / "life_state.db"
         self.db: sqlite3.Connection | None = None
         self._current: DailyState | None = None
@@ -165,13 +167,27 @@ class StateStore:
                 (day, _encode([asdict(s) for s in slots])),
             )
 
+    def forecast_settings(self) -> dict:
+        return normalize_forecast_settings(
+            self.setting("forecast", {"mode": "simulated"})
+        )
+
     def forecast(self, day: str, settings: dict | None = None) -> dict:
         if settings is None:
-            settings = self.setting("forecast", {"enabled": False, "place": ""})
-        row = self.db.execute(
-            "SELECT * FROM weather_forecasts WHERE day=? AND place=?",
-            (day, settings["place"]),
-        ).fetchone()
+            settings = self.forecast_settings()
+        row = None
+        if settings["mode"] == "forecast":
+            row = self.db.execute(
+                "SELECT * FROM weather_forecasts WHERE day=? AND place=?",
+                (day, settings["place"]),
+            ).fetchone()
+            if row and row["captured_at"]:
+                try:
+                    offset = datetime.fromisoformat(row["captured_at"]).utcoffset()
+                except ValueError:
+                    offset = None
+                if offset != self.clock.now().utcoffset():
+                    row = None
         return {
             **settings,
             "date": day if row else "",
@@ -183,6 +199,16 @@ class StateStore:
         }
 
     def save_forecast(self, forecast: dict):
+        if forecast.get("latitude") is not None:
+            current = self.forecast_settings()
+            if (
+                current["mode"] == "forecast"
+                and current["place"] == forecast["place"]
+                and current["latitude"] is None
+            ):
+                for key in ("latitude", "longitude", "resolved_place"):
+                    current[key] = forecast[key]
+                self.save_setting("forecast", current)
         self.db.execute(
             "INSERT OR REPLACE INTO weather_forecasts VALUES (?, ?, ?, ?, ?)",
             (

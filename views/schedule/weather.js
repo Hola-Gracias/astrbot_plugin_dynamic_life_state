@@ -1,28 +1,24 @@
 import { api } from "./api.js";
 import { app, dayPrefix, fieldVisible, text, weatherIcon } from "./state.js";
 import {
-  els, h, infoBox, panelHead, pill, showToast, updateEditActions,
+  button, els, h, infoBox, panelHead, pill, showToast, updateEditActions,
 } from "./ui.js";
 
-/* 天气页签：8 时段阅读、编辑、保存与恢复自动。 */
-
 const SOURCE_LABELS = {
-  none: "无",
+  none: "不使用天气",
   override: "手动覆写",
-  generated: "自动生成",
+  generated: "模拟天气",
   state: "当日快照",
   forecast: "真实天气",
 };
 
 let weatherDraft = [];
-let forecastDraft = null;
 let baseWeather = "";
 let weatherInvalid = new Set();
 export let dirty = false;
 
 export function beginEdit() {
   const payload = app.payload;
-  forecastDraft = { enabled: false, place: "", ...payload.weather_forecast };
   weatherDraft = weatherDraftFrom(payload.weather_manual_draft || payload.weather);
   baseWeather = weatherSignature(weatherDraft);
   weatherInvalid = validateWeather();
@@ -30,81 +26,76 @@ export function beginEdit() {
 
 export function discard() {
   weatherDraft = [];
-  forecastDraft = null;
   baseWeather = "";
   weatherInvalid.clear();
   dirty = false;
 }
 
 export function renderActions() {
-  const missingPlace = forecastDraft.enabled && !forecastDraft.place.trim();
-  updateEditActions(dirty, dirty && !weatherInvalid.size && !missingPlace);
+  const canSave = dirty || app.payload.weather_source === "none";
+  updateEditActions(dirty, canSave && !weatherInvalid.size);
 }
 
-export function render() {
+export function render(openPolicy, changeForecast) {
   const panel = h("section", "panel panel--pad");
-  const visible = fieldVisible("weather");
-  const headActions = [];
+  const payload = app.payload;
+  if (!payload) return panel;
+  const { weather_source: source, weather_place: place, weather_forecast: policy } = payload;
+  const canEdit = payload.weather_editable && (payload.is_today || payload.is_tomorrow);
+  const actions = [];
+  const clear = () => button("清除覆写", "btn btn--danger btn--sm", () => changeForecast(true));
   if (app.editing) {
-    headActions.push(weatherForecastToggle());
-    if (forecastDraft.enabled) {
-      headActions.push(weatherPlaceField());
-    }
+    if (canEdit && payload.weather_override) actions.push(clear());
   } else {
     if (app.mode === "full") {
-      headActions.push(pill("来源 · " + sourceLabel(), "muted"));
+      const location = source === "forecast" && place ? "（" + place + "）" : "";
+      actions.push(pill("来源 · " + SOURCE_LABELS[source] + location, "muted"));
     }
-    if (app.payload && app.payload.season) {
-      headActions.push(h("span", "season-badge", app.payload.season));
+    if (payload.season && fieldVisible("season")) {
+      actions.push(h("span", "season-badge", payload.season));
     }
+    actions.push(button("天气策略", "btn btn--ghost btn--sm", openPolicy));
   }
-  panel.append(
-    panelHead(
-      null,
-      dayPrefix() + " · 天气",
-      headActions,
-      app.editing ? [els.dirtyPill] : []
-    )
-  );
-
-  if (!visible) {
+  panel.append(panelHead(null, dayPrefix() + " · 天气", actions));
+  if (!fieldVisible("weather")) {
     panel.append(infoBox("当前配置对 Bot 隐藏"));
     return panel;
   }
-
   if (app.editing) {
-    panel.append(renderWeatherEditor());
+    const editor = h("div", "weather-editor");
+    const note = h("p", "weather-error");
+    note.hidden = true;
+    editor.append(weatherTable(weatherDraft, true), note);
+    panel.append(editor);
     return panel;
   }
-
-  const summary = text(app.payload && app.payload.weather_summary);
-  const summaryCard = h("div", "weather-summary");
-  summaryCard.append(h("p", "weather-summary__text", summary || "暂无天气概览。"));
-  const meta = h("div", "weather-meta");
-  if (app.payload && app.payload.is_tomorrow) {
-    meta.append(pill("明天尚未生成 · 可预设", "warn"));
+  const summary = h("div", "weather-summary");
+  let description = payload.weather_summary || "暂无天气概览。";
+  if (source === "none") {
+    if (payload.is_history) description = "当日无天气记录。";
+    else if (policy.mode === "disabled") description = "已关闭天气。";
+    else if (payload.is_tomorrow) description = "暂无明日预报。";
+    else description = "未能获取「" + policy.place + "」的真实天气。";
   }
-  if (app.mode === "full" && app.payload && app.payload.weather_override) {
-    meta.append(pill("手动覆写", "warn"));
+  summary.append(h("p", "weather-summary__text", description));
+  if (canEdit && payload.weather_override) {
+    summary.append(clear());
+  } else if (canEdit && policy.mode === "forecast") {
+    const refresh = button("刷新预报", "btn btn--ghost btn--sm", async () => {
+      refresh.disabled = true;
+      refresh.textContent = "刷新中…";
+      try {
+        await changeForecast(false);
+      } finally {
+        refresh.textContent = "刷新预报";
+        refresh.disabled = false;
+      }
+    });
+    summary.append(refresh);
   }
-  if (meta.childElementCount) {
-    summaryCard.append(meta);
-  }
-  panel.append(summaryCard);
-
-  const rows = Array.isArray(app.payload && app.payload.weather)
-    ? app.payload.weather
-    : [];
-  if (!rows.length) {
-    panel.append(infoBox("暂无天气数据。"));
-    return panel;
-  }
-  panel.append(weatherTable(rows, false));
+  panel.append(summary);
+  if (payload.weather.length) panel.append(weatherTable(payload.weather, false));
   return panel;
-}
-
-function sourceLabel() {
-  return SOURCE_LABELS[text(app.payload && app.payload.weather_source)] || "无";
 }
 
 function weatherTable(rows, editable) {
@@ -123,12 +114,14 @@ function weatherTable(rows, editable) {
   const slotMap = new Map(
     (app.meta.natural_slots || []).map((slot) => [slot.name, slot])
   );
+  const forecastMap = new Map(app.meta.forecast_slots.map((slot) => [slot.name, slot]));
   rows.forEach((row, index) => {
     const tr = document.createElement("tr");
     tr.dataset.index = String(index);
     const slot = slotMap.get(row.time);
     const timeCell = h("td", "weather-table__time");
-    timeCell.append(h("span", "", row.time));
+    const forecast = forecastMap.get(row.time);
+    timeCell.append(h("span", "", forecast ? forecast.start + " — " + forecast.end : row.time));
     if (slot) {
       timeCell.append(h("span", "meta", " " + slot.start + "—" + slot.end));
     }
@@ -143,7 +136,7 @@ function weatherTable(rows, editable) {
         )
       );
       tr.append(h("td", "", row.temperature != null ? row.temperature + "℃" : "—"));
-      tr.append(h("td", "", row.precipitation || "无"));
+      tr.append(h("td", "", row.precipitation || app.meta.weather_default.precipitation));
       tr.append(
         h(
           "td",
@@ -174,8 +167,8 @@ function weatherTable(rows, editable) {
 
     const temperature = document.createElement("input");
     temperature.type = "number";
-    temperature.min = "-50";
-    temperature.max = "60";
+    temperature.min = app.meta.limits.temperature_min;
+    temperature.max = app.meta.limits.temperature_max;
     temperature.value = text(draft.temperature);
     temperature.addEventListener("input", () => {
       draft.temperature = temperature.value;
@@ -210,7 +203,7 @@ function weatherTable(rows, editable) {
 
     const wind = document.createElement("input");
     wind.type = "text";
-    wind.maxLength = 40;
+    wind.maxLength = app.meta.limits.wind;
     wind.value = draft.wind;
     wind.addEventListener("input", () => {
       draft.wind = wind.value;
@@ -245,14 +238,14 @@ function weatherDraftFrom(rows) {
     }
   }
   return app.meta.natural_slots.map((slot) => {
-    const row = map.get(slot.name) || {};
+    const row = map.get(slot.name) || app.meta.weather_default;
     const temp = Number(row.temperature);
     const probability = Number(row.precipitation_probability);
     return {
       time: slot.name,
-      condition: text(row.condition) || "晴",
-      temperature: Number.isFinite(temp) ? Math.round(temp) : 20,
-      precipitation: text(row.precipitation) || "无",
+      condition: row.condition,
+      temperature: temp,
+      precipitation: row.precipitation,
       precipitation_probability: Number.isFinite(probability)
         ? Math.max(0, Math.min(100, Math.round(probability)))
         : 0,
@@ -276,9 +269,6 @@ function weatherSignature(rows) {
 
 function validateWeather() {
   const invalid = new Set();
-  if (forecastDraft.enabled) {
-    return invalid;
-  }
   weatherDraft.forEach((row, index) => {
     const rawTemperature = text(row.temperature).trim();
     const rawProbability = text(row.precipitation_probability).trim();
@@ -287,8 +277,8 @@ function validateWeather() {
     if (
       !rawTemperature ||
       !Number.isInteger(temperature) ||
-      temperature < -50 ||
-      temperature > 60
+      temperature < app.meta.limits.temperature_min ||
+      temperature > app.meta.limits.temperature_max
     ) {
       invalid.add(index);
     }
@@ -309,10 +299,7 @@ function validateWeather() {
 
 function touchWeather() {
   weatherInvalid = validateWeather();
-  const saved = app.payload.weather_forecast;
-  dirty = forecastDraft.enabled !== saved.enabled ||
-    forecastDraft.place.trim() !== saved.place ||
-    (!forecastDraft.enabled && weatherSignature(weatherDraft) !== baseWeather);
+  dirty = weatherSignature(weatherDraft) !== baseWeather;
   refreshWeatherErrors();
   renderActions();
 }
@@ -339,70 +326,6 @@ function refreshWeatherErrors() {
   }
 }
 
-function weatherForecastToggle() {
-  const input = document.createElement("input");
-  input.type = "checkbox";
-  input.setAttribute("role", "switch");
-  input.checked = forecastDraft.enabled;
-  input.addEventListener("change", () => {
-    forecastDraft.enabled = input.checked;
-    touchWeather();
-    els.weatherPanel.replaceChildren(render());
-  });
-  const track = h("span", "switch__track");
-  const control = h("span", "switch");
-  control.append(input, track);
-  const toggle = h("label", "weather-forecast-toggle");
-  toggle.append(control, h("span", "weather-forecast-toggle__label", "真实天气"));
-  return toggle;
-}
-
-function weatherPlaceField() {
-  const field = h("label", "weather-place");
-  const place = document.createElement("input");
-  place.type = "text";
-  place.maxLength = 80;
-  place.placeholder = "例如：上海";
-  place.value = forecastDraft.place;
-  place.addEventListener("input", () => {
-    forecastDraft.place = place.value;
-    touchWeather();
-  });
-  field.append(h("span", "weather-place__label", "地点"), place);
-  return field;
-}
-
-function renderWeatherEditor() {
-  const wrap = h("div", "weather-editor");
-  if (forecastDraft.enabled) {
-    wrap.append(h("p", "hint", "支持中国大陆地点。当天没有预报或地点变更时，保存后获取预报。手动预设优先。"));
-    if (app.payload.weather_source === "forecast") {
-      wrap.append(weatherTable(app.payload.weather, false));
-    }
-    return wrap;
-  }
-  wrap.append(
-    h(
-      "p",
-      "hint",
-      "8 个自然时段；气温 -50～60 ℃，降水概率 0～100%。"
-    )
-  );
-  wrap.append(weatherTable(weatherDraft, true));
-  const note = h("p", "weather-error", "");
-  note.hidden = true;
-  wrap.append(note);
-  if (weatherInvalid.size) {
-    const names = [...weatherInvalid]
-      .map((index) => weatherDraft[index] && weatherDraft[index].time)
-      .filter(Boolean)
-      .join("、");
-    note.textContent = "请检查这些时段的气温、概率或天气：" + names;
-    note.hidden = false;
-  }
-  return wrap;
-}
-
 export function save() {
   if (!app.payload.weather_editable) {
     showToast("当前天气不可编辑。", true);
@@ -415,16 +338,13 @@ export function save() {
     showToast("存在无效的天气输入，请检查气温与降水概率。", true);
     return;
   }
-  const data = { date: app.date, forecast: forecastDraft };
-  if (!forecastDraft.enabled && weatherSignature(weatherDraft) !== baseWeather) {
-    data.weather = weatherDraft.map((row) => ({
-      time: row.time,
-      condition: row.condition,
+  return api.saveWeather({
+    date: app.date,
+    weather: weatherDraft.map((row) => ({
+      ...row,
       temperature: Number(row.temperature),
-      precipitation: row.precipitation,
       precipitation_probability: Number(row.precipitation_probability),
-      wind: text(row.wind).trim(),
-    }));
-  }
-  return api.saveWeather(data);
+      wind: row.wind.trim(),
+    })),
+  });
 }

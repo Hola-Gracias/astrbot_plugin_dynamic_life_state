@@ -8,7 +8,10 @@ import * as schedule from "./schedule.js";
 import * as plans from "./plans.js";
 import * as weather from "./weather.js";
 import * as customization from "./customization.js";
+import * as settings from "./settings.js";
 
+const forms = { custom: customization, settings };
+let syncSchedule = false;
 const panels = { schedule, plans, weather };
 const containers = {
   schedule: els.schedulePanel,
@@ -110,15 +113,31 @@ function renderChrome() {
     ? "可用记录 " + app.available.size + " 天"
     : "读取中…";
 
-  const custom = app.section === "custom";
-  els.heroTitle.textContent = custom ? "生成定制" : "日程状态";
-  els.scheduleSection.hidden = custom;
-  els.customSection.hidden = !custom;
-  els.refreshBtn.disabled = app.loading || app.saving;
-
-  if (custom) {
+  const form = forms[app.section];
+  const busy = app.loading || app.saving;
+  const planning = app.editing && app.tab === "plans";
+  els.heroTitle.textContent = { schedule: "日程状态", custom: "生成定制", settings: "配置" }[app.section];
+  els.scheduleSection.hidden = Boolean(form);
+  els.customSection.hidden = app.section !== "custom";
+  els.settingsSection.hidden = app.section !== "settings";
+  els.refreshBtn.disabled = busy;
+  els.sideNav.inert = busy;
+  els.editBtn.hidden = Boolean(form) || app.editing;
+  els.saveBtn.hidden = !form && !app.editing;
+  els.saveBtn.textContent = app.saving ? "保存中…" : "保存";
+  els.cancelBtn.hidden = !form && (!app.editing || planning);
+  els.cancelBtn.textContent = form ? "还原" : "取消";
+  els.cancelBtn.disabled = busy;
+  els.doneBtn.hidden = !planning;
+  els.doneBtn.disabled = busy;
+  els.dirtyPill.hidden = true;
+  if (form) {
+    els.customSection.inert = busy;
+    els.settingsSection.inert = busy;
+    form.render();
     return;
   }
+  els.scheduleSection.inert = busy;
   renderControlbar();
 }
 
@@ -158,18 +177,9 @@ function renderControlbar() {
   els.todayBtn.disabled = app.loading || app.saving || app.date === app.today;
   els.dateBtn.disabled = app.loading || app.saving;
 
-  els.editIdle.hidden = editable;
-  els.editActive.hidden = !editable;
-  els.editBtn.disabled = !capability.allowed || app.loading;
+  els.editBtn.disabled = !capability.allowed || app.loading || app.saving;
   els.editBtn.title = capability.reason || "编辑当前页签";
-
-  els.saveBtn.textContent = app.saving ? "保存中…" : "保存";
-  els.cancelBtn.disabled = app.saving;
-  if (editable) {
-    panels[app.tab].renderActions();
-  } else {
-    els.dirtyPill.hidden = true;
-  }
+  if (editable) panels[app.tab].renderActions();
 }
 
 /* ------------------------------------------------------------------ */
@@ -183,10 +193,7 @@ function renderAll() {
 }
 
 function renderSection() {
-  if (app.section === "custom") {
-    customization.render();
-    return;
-  }
+  if (app.section !== "schedule") return;
   for (const [key, node] of Object.entries(containers)) {
     node.hidden = key !== app.tab;
   }
@@ -195,7 +202,9 @@ function renderSection() {
   if (app.loading) {
     target.replaceChildren();
   } else {
-    target.replaceChildren(panels[app.tab].render());
+    target.replaceChildren(app.tab === "weather"
+      ? weather.render(openWeatherPolicy, changeForecast)
+      : panels[app.tab].render());
   }
 }
 
@@ -219,10 +228,15 @@ async function enterEditing() {
     return;
   }
   try {
-    await panels[app.tab].beginEdit(load);
+    app.loading = true;
+    renderChrome();
+    await panels[app.tab].beginEdit(load, renderChrome);
   } catch (error) {
     showError(explainErrorMessage(error.message));
     return;
+  } finally {
+    app.loading = false;
+    renderChrome();
   }
   modeBeforeEdit = app.mode;
   app.mode = "full";
@@ -232,69 +246,81 @@ async function enterEditing() {
 }
 
 async function saveCurrent() {
-  if (app.saving) {
+  if (app.saving || app.loading || els.saveBtn.hidden || els.saveBtn.disabled) return;
+  const form = forms[app.section];
+  if (!form && app.tab === "plans") {
+    await plans.save();
     return;
   }
-  if (app.section === "custom") {
-    await customization.save();
-    renderChrome();
-    return;
-  }
-  if (!app.editing) {
-    return;
-  }
-  if (app.tab === "plans") {
-    if (await plans.save()) {
-      exitEditing();
-      renderAll();
-    }
-    return;
-  }
-  const isWeather = app.tab === "weather";
   try {
-    const request = panels[app.tab].save();
-    if (!request) {
-      return;
-    }
+    const request = form ? form.save() : panels[app.tab].save();
+    if (!request) return;
     app.saving = true;
     showError("");
     renderChrome();
     const result = await request;
-    app.saving = false;
-    exitEditing();
-    await load(app.date);
-    showToast(result?.message || (isWeather ? "天气已保存。" : "日程已保存。"));
+    if (form) {
+      if (app.section === "settings") syncSchedule = true;
+      showToast(result);
+    } else {
+      exitEditing();
+      await load(app.date);
+      showToast(result.message || "已保存。");
+    }
   } catch (error) {
-    app.saving = false;
     showError(explainErrorMessage(error.message));
-    showToast(isWeather ? "天气保存失败。" : "保存失败，请检查输入。", true);
+    showToast("保存失败，请检查输入。", true);
+  } finally {
+    app.saving = false;
     renderChrome();
   }
 }
 
-async function guardEditing(reason) {
-  if (!app.editing) {
-    return true;
+async function changeForecast(clear) {
+  if (app.saving || app.loading) return;
+  if (clear && !(await askConfirm("清除当日手动覆写并恢复天气策略？", "清除覆写"))) return;
+  app.saving = true;
+  renderChrome();
+  showError("");
+  try {
+    const action = clear ? api.resetWeather : api.refreshWeather;
+    const result = await action({ date: app.date });
+    if (app.editing) exitEditing();
+    await load(app.date);
+    showToast(result.message);
+  } catch (error) {
+    showError(explainErrorMessage(error.message));
+  } finally {
+    app.saving = false;
+    renderChrome();
   }
-  if (
-    panels[app.tab].dirty &&
-    !(await askConfirm("有未保存的修改，确定" + reason + "并放弃吗？", "放弃修改"))
-  ) {
-    return false;
+}
+
+function hasChanges() {
+  return forms[app.section]?.dirty || (app.editing && panels[app.tab].dirty);
+}
+
+async function guard(reason) {
+  if (app.saving || app.loading) return false;
+  if (hasChanges()) {
+    if (!(await askConfirm("有未保存的修改，确定" + reason + "并放弃吗？", "放弃修改"))) {
+      return false;
+    }
+    forms[app.section]?.reset();
   }
-  exitEditing();
+  if (app.editing) exitEditing();
   return true;
 }
 
 async function cancelEditing() {
-  if (app.saving) {
+  if (app.saving || app.loading) return;
+  const form = forms[app.section];
+  if (form) {
+    form.reset();
+    showError("");
     return;
   }
-  if (panels[app.tab].dirty && !(await askConfirm("放弃未保存的修改？", "放弃修改"))) {
-    return;
-  }
-  exitEditing();
-  renderAll();
+  if (await guard("退出编辑")) renderAll();
 }
 
 async function requestDate(date) {
@@ -307,7 +333,7 @@ async function requestDate(date) {
   if (target === app.date) {
     return;
   }
-  if (!(await guardEditing("切换日期"))) {
+  if (!(await guard("切换日期"))) {
     return;
   }
   await load(target);
@@ -330,7 +356,7 @@ async function switchTab(tab) {
   if (!tab || tab === app.tab || app.saving) {
     return;
   }
-  if (!(await guardEditing("切换页签"))) {
+  if (!(await guard("切换页签"))) {
     return;
   }
   app.tab = tab;
@@ -338,52 +364,46 @@ async function switchTab(tab) {
   renderAll();
 }
 
+async function loadForm() {
+  app.loading = true;
+  showError("");
+  renderChrome();
+  try {
+    await forms[app.section].read();
+  } catch (error) {
+    showError(explainErrorMessage(error.message));
+  } finally {
+    app.loading = false;
+    renderChrome();
+  }
+}
+
 async function switchSection(section) {
-  if (!section || section === app.section || app.saving) {
-    return;
-  }
-  if (app.section === "schedule") {
-    if (!(await guardEditing("切换板块"))) {
-      return;
-    }
-  } else if (!(await customization.guard())) {
-    return;
-  }
+  if (!section || section === app.section || !(await guard("切换板块"))) return;
   app.section = section;
   openCalendar(false);
   showError("");
-  if (section === "custom" && !customization.isLoaded()) {
-    try {
-      await customization.read();
-    } catch (error) {
-      showError(explainErrorMessage(error.message));
-    }
+  if (forms[section]) {
+    await loadForm();
+  } else if (syncSchedule) {
+    syncSchedule = false;
+    await load(app.date);
+  } else {
+    renderAll();
   }
-  renderAll();
+}
+
+async function openWeatherPolicy() {
+  await switchSection("settings");
+  if (app.section === "settings") {
+    document.getElementById("weatherPolicy").scrollIntoView({ block: "start" });
+  }
 }
 
 async function refresh() {
-  if (app.saving || app.loading) {
-    return;
-  }
-  if (app.section === "custom") {
-    if (!(await customization.guard())) {
-      return;
-    }
-    try {
-      await customization.read();
-      showError("");
-      renderAll();
-      showToast("已刷新生成定制。");
-    } catch (error) {
-      showError(explainErrorMessage(error.message));
-    }
-    return;
-  }
-  if (!(await guardEditing("刷新"))) {
-    return;
-  }
-  await load(app.date || null);
+  if (!(await guard("刷新"))) return;
+  if (forms[app.section]) await loadForm();
+  else await load(app.date || null);
 }
 
 /* ------------------------------------------------------------------ */
@@ -398,6 +418,7 @@ function bindEvents() {
   bindCalendar(requestDate);
   bindConfirm();
   customization.bind(saveCurrent);
+  settings.bind();
 
   els.modeSwitch.querySelectorAll("[data-mode]").forEach((node) => {
     node.addEventListener("click", () => switchMode(node.dataset.mode));
@@ -411,6 +432,7 @@ function bindEvents() {
     event.preventDefault();
     saveCurrent();
   });
+  els.doneBtn.addEventListener("click", cancelEditing);
   els.cancelBtn.addEventListener("click", cancelEditing);
 
   document.addEventListener("keydown", (event) => {
@@ -421,7 +443,7 @@ function bindEvents() {
       }
       return;
     }
-    if (event.key === "Escape") {
+    if (event.key === "Escape" && !app.saving) {
       if (!els.calendar.hidden) {
         openCalendar(false);
         return;
@@ -429,7 +451,7 @@ function bindEvents() {
       if (plans.closePlanForm()) {
         return;
       }
-      if (app.editing && app.tab === "schedule") {
+      if (app.editing) {
         cancelEditing();
         return;
       }
@@ -440,7 +462,7 @@ function bindEvents() {
     }
   });
   window.addEventListener("beforeunload", (event) => {
-    if ((app.editing && panels[app.tab].dirty) || customization.dirty) {
+    if (hasChanges()) {
       event.preventDefault();
       event.returnValue = "";
     }

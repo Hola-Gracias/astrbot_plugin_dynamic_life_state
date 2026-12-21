@@ -2,21 +2,25 @@ import re
 from contextlib import contextmanager
 from datetime import date
 
-from ..utils.text import extract_first_json_object
-from ..utils.weather import find_outfit_conflicts
+from ..utils.text import clean_singleline, extract_first_json_object
+from ..utils.weather import find_outfit_conflicts, format_weather_slots
 from .models import (
     Clock,
+    DailyState,
     DayWeather,
-    LifeState,
+    Environment,
+    GenerationContext,
     Logger,
     PlanSnapshot,
     PluginConfig,
     RuntimePorts,
+    Schedule,
     parse_timeline,
 )
 
 MAX_GENERATION_ATTEMPTS = 3
 MAX_AUTO_RETRIES_PER_DAY = 3
+MAX_WEATHER_SUMMARY_LENGTH = 80
 
 
 class Generator:
@@ -56,7 +60,8 @@ class Generator:
         weather: DayWeather,
         holiday: str,
         plans: list[PlanSnapshot],
-    ) -> LifeState:
+        history_dates: list[str],
+    ) -> DailyState:
         correction = ""
         for attempt in range(1, MAX_GENERATION_ATTEMPTS + 1):
             request = prompt + correction
@@ -76,6 +81,13 @@ class Generator:
                 for key in ("schedule_summary", "style_summary"):
                     if not isinstance(raw.get(key), str):
                         raise ValueError(f"缺少字符串字段 {key}。")
+                weather_summary = weather.summary
+                if weather.is_forecast:
+                    weather_summary = clean_singleline(
+                        raw.get("weather_summary"), MAX_WEATHER_SUMMARY_LENGTH
+                    )
+                    if not weather_summary:
+                        raise ValueError("weather_summary 必须是非空的简短天气摘要。")
                 rows = raw.get("timeline")
                 if not isinstance(rows, list) or len(rows) < 3:
                     raise ValueError("timeline 至少需要 3 条时段。")
@@ -103,27 +115,63 @@ class Generator:
                     raise
                 correction = f"\n\n上次输出无效：{exc} 请修正并重新输出完整 JSON。"
                 continue
-            conflicts = find_outfit_conflicts(entries, weather.season)
+            conflicts = find_outfit_conflicts(entries, weather) if weather.slots else []
             if conflicts:
                 details = "、".join(
                     f"{e.start}-{e.end}（{word}）" for e, word in conflicts
                 )
                 if attempt < MAX_GENERATION_ATTEMPTS:
-                    correction = f"\n\n以下穿搭与{weather.season.label}冲突：{details}。请修正后重新输出完整 JSON。"
+                    correction = (
+                        f"\n\n以下穿搭与今日气温（{weather.low}~{weather.high}℃）冲突："
+                        f"{details}。请修正后重新输出完整 JSON。"
+                    )
                     continue
                 self.logger.warning(
-                    f"Seasonal outfit conflicts accepted after {attempt} attempts: {details}"
+                    f"Temperature-related outfit conflicts accepted after {attempt} attempts: {details}"
                 )
-            return LifeState(
+            stamp = self.clock.now().isoformat()
+            environment = Environment.from_weather(weather, holiday, plans)
+            environment.weather_summary = weather_summary
+            return DailyState(
                 date=weather.date,
-                timeline=entries,
-                holiday=holiday,
-                season=weather.season.label,
-                schedule_summary=raw["schedule_summary"],
-                style_summary=raw["style_summary"],
-                weather_summary=weather.summary,
-                weather=weather.slots,
-                active_plans=plans,
-                generated_at=self.clock.now().isoformat(),
+                schedule=Schedule(
+                    entries, raw["schedule_summary"], raw["style_summary"]
+                ),
+                environment=environment,
+                generated_at=stamp,
+                updated_at=stamp,
+                generation_context=GenerationContext(
+                    weather.source, weather_summary, weather.place, plans, history_dates
+                ),
             )
         raise AssertionError("Unreachable generation attempt")
+
+    async def summarize_weather(
+        self, weather: DayWeather, config: PluginConfig, instructions: str
+    ) -> str:
+        """Summarize a new forecast for an already generated day.
+
+        Args:
+            weather: The captured forecast for that date.
+            config: Plugin configuration with the generation provider.
+            instructions: The formatting requirements for the summary.
+
+        Returns:
+            A short, single-line weather summary.
+
+        Raises:
+            ValueError: The model did not return a usable summary.
+        """
+        text = await self.ports.complete(
+            config.llm_provider_id,
+            f"{format_weather_slots(weather)}\n\n{instructions}\n"
+            "只输出包含 weather_summary 字段的 JSON 对象。",
+            f"dynamic_life_state_weather_{weather.date}",
+        )
+        raw = extract_first_json_object(text)
+        summary = clean_singleline(
+            raw.get("weather_summary"), MAX_WEATHER_SUMMARY_LENGTH
+        )
+        if not summary:
+            raise ValueError("weather_summary 必须是非空的简短天气摘要。")
+        return summary

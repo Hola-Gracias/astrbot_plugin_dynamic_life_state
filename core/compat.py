@@ -23,6 +23,7 @@ from .models import (
     PlanSnapshot,
     Schedule,
     TimelineEntry,
+    normalize_forecast_settings,
     parse_timeline,
 )
 from .storage import StateStore
@@ -161,7 +162,7 @@ def _legacy_day(raw: dict, store: StateStore) -> DailyState:
 
 def _import_document(store: StateStore, path: Path, raw: dict):
     version = raw.get("schema_version", 0)
-    if version not in (0, 1, 2):
+    if version not in (0, 1):
         raise ValueError("未知版本。")
     if path.name == "weather_overrides.json":
         overrides = raw["overrides"] if "schema_version" in raw else raw
@@ -174,11 +175,7 @@ def _import_document(store: StateStore, path: Path, raw: dict):
         for day, slots in parsed:
             store.save_override(day, slots)
     elif path.name == "weather_forecast.json":
-        settings = {"enabled": raw["enabled"], "place": raw["place"]}
-        if not isinstance(settings["enabled"], bool) or not isinstance(
-            settings["place"], str
-        ):
-            raise ValueError("天气设置格式无效。")
+        settings = normalize_forecast_settings(raw)
         if not isinstance(raw.get("summary", ""), str):
             raise ValueError("预报摘要格式无效。")
         if raw.get("slots"):
@@ -188,7 +185,8 @@ def _import_document(store: StateStore, path: Path, raw: dict):
                 raise ValueError("预报时段不完整。")
             store.save_forecast(
                 {
-                    **raw,
+                    **settings,
+                    "date": raw["date"],
                     "slots": slots,
                     "captured_at": "",
                     "summary": raw.get("summary") or "",

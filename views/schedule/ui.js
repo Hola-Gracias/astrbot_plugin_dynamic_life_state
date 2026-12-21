@@ -18,8 +18,9 @@ export const els = {
   calendar: document.getElementById("calendar"),
   calTitle: document.getElementById("calTitle"),
   calGrid: document.getElementById("calGrid"),
-  editIdle: document.getElementById("editIdle"),
-  editActive: document.getElementById("editActive"),
+  doneBtn: document.getElementById("doneBtn"),
+  settingsSection: document.getElementById("settingsSection"),
+  settingsForm: document.getElementById("settingsForm"),
   editBtn: document.getElementById("editBtn"),
   saveBtn: document.getElementById("saveBtn"),
   cancelBtn: document.getElementById("cancelBtn"),
@@ -34,9 +35,6 @@ export const els = {
   stylePreferencesInput: document.getElementById("stylePreferencesInput"),
   routineCount: document.getElementById("routineCount"),
   styleCount: document.getElementById("styleCount"),
-  customSavedPill: document.getElementById("customSavedPill"),
-  saveCustomBtn: document.getElementById("saveCustomBtn"),
-  resetCustomBtn: document.getElementById("resetCustomBtn"),
   toast: document.getElementById("toast"),
   confirmDialog: document.getElementById("confirmDialog"),
   confirmMessage: document.getElementById("confirmMessage"),
@@ -153,7 +151,7 @@ export function setPill(node, label, tone) {
   node.textContent = label;
 }
 
-export function panelHead(eyebrow, title, rightNodes, inlineNodes) {
+export function panelHead(eyebrow, title, rightNodes) {
   const head = h("div", "panel__head");
   if (eyebrow || title) {
     const left = h("div", "panel__head-text");
@@ -162,16 +160,6 @@ export function panelHead(eyebrow, title, rightNodes, inlineNodes) {
     }
     if (title) {
       left.append(h("h2", "", title));
-    }
-    const inline = h("div", "panel__head-inline");
-    for (const node of inlineNodes || []) {
-      if (node) {
-        inline.append(node);
-      }
-    }
-    if (inline.childElementCount) {
-      left.classList.add("panel__head-text--inline");
-      left.append(inline);
     }
     head.append(left);
   }
@@ -193,5 +181,13 @@ export function infoBox(message, tone) {
 
 export function updateEditActions(dirty, canSave) {
   els.saveBtn.disabled = app.saving || !canSave;
+  setPill(els.dirtyPill, "有未保存修改", "warn");
   els.dirtyPill.hidden = !dirty;
+}
+
+export function updateFormActions(loaded, dirty, valid = true) {
+  els.dirtyPill.hidden = !loaded;
+  setPill(els.dirtyPill, dirty ? "有未保存修改" : "已保存", dirty ? "warn" : "ok");
+  els.cancelBtn.disabled = app.saving || app.loading || !dirty;
+  els.saveBtn.disabled = els.cancelBtn.disabled || !valid;
 }

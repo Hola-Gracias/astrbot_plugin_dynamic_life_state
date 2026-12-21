@@ -5,17 +5,19 @@ from dataclasses import asdict, dataclass, field
 from typing import Protocol
 
 from ..utils.time_slot import Clock as Clock
-from ..utils.time_slot import TimeInterval, sorted_disjoint
+from ..utils.time_slot import TimeInterval, resolve_timezone, sorted_disjoint
 from ..utils.weather import DayWeather as DayWeather
 from ..utils.weather import SeasonProfile as SeasonProfile
 from ..utils.weather import WeatherSlot
+from ..utils.weather_forecast import valid_coordinates
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 2
 MAX_HISTORY_REFERENCE_DAYS = 7
 DEFAULT_HISTORY_RETENTION_DAYS = 7
 MAX_ACTIVE_PLANS = 5
 MAX_ARCHIVED_PLANS = 50
 LIMITS = {
+    "weather_place": 80,
     "title": 50,
     "detail": 300,
     "customization": 2000,
@@ -23,8 +25,8 @@ LIMITS = {
     "long_text": 4000,
 }
 OPTIONAL_TIMELINE_FIELDS = {
-    "mood": {"label": "状态", "icon": "🙂"},
     "location": {"label": "地点", "icon": "📍"},
+    "mood": {"label": "状态", "icon": "🙂"},
     "note": {"label": "备注", "icon": "🗒️"},
 }
 TIME_SCOPES = ("current", "prev_current", "current_next", "prev_current_next", "full")
@@ -39,9 +41,65 @@ CONTENT_FIELDS = (
     *OPTIONAL_TIMELINE_FIELDS,
 )
 ContentScope = frozenset[str]
+SESSION_LIST_MODES = {"whitelist": "白名单", "blacklist": "黑名单", "none": "全部启用"}
+INJECTION_MODES = {
+    "extra_user_content_parts": "临时用户上下文",
+    "fake_tool_call": "伪造工具调用",
+}
+WEATHER_MODES = {
+    "simulated": "自动模拟",
+    "forecast": "真实城市",
+    "disabled": "不使用天气",
+}
+FALLBACK_POLICIES = {"none": "不使用天气", "simulated": "回退模拟天气"}
+
+
+def normalize_forecast_settings(settings: object, previous: dict | None = None) -> dict:
+    """Validate the shared settings format used by the API and stored documents."""
+    if not isinstance(settings, dict):
+        raise ValueError("天气设置无效。")
+    if "mode" in settings:
+        mode = settings["mode"]
+    elif isinstance(settings.get("enabled"), bool):
+        mode = "forecast" if settings["enabled"] else "simulated"
+    else:
+        raise ValueError("请选择天气模式。")
+    if not isinstance(mode, str) or mode not in WEATHER_MODES:
+        raise ValueError("天气模式无效。")
+    policy = settings.get(
+        "fallback_policy", previous["fallback_policy"] if previous else "none"
+    )
+    if not isinstance(policy, str) or policy not in FALLBACK_POLICIES:
+        raise ValueError("真实天气获取失败时的处理方式无效。")
+    place = settings.get("place", "")
+    if not isinstance(place, str) or len(place.strip()) > LIMITS["weather_place"]:
+        raise ValueError(f"地点须为不超过 {LIMITS['weather_place']} 字的文本。")
+    place = place.strip()
+    if mode == "forecast" and not place:
+        raise ValueError("使用真实天气时请输入地点，例如重庆或东京。")
+    # API clients may change the query, but only persisted coordinates are trusted.
+    cache = settings if previous is None else previous
+    lat, lon = cache.get("latitude"), cache.get("longitude")
+    resolved = cache.get("resolved_place", "")
+    if (
+        mode != "forecast"
+        or cache.get("place", "").strip() != place
+        or not valid_coordinates(lat, lon)
+    ):
+        lat, lon, resolved = None, None, ""
+    return {
+        "enabled": mode == "forecast",
+        "place": place,
+        "mode": mode,
+        "fallback_policy": policy,
+        "latitude": lat,
+        "longitude": lon,
+        "resolved_place": resolved if isinstance(resolved, str) else "",
+    }
 
 
 class RuntimePorts(Protocol):
+    def save_config(self) -> None: ...
     async def complete(self, provider_id: str, prompt: str, session_id: str) -> str: ...
     async def persona(self, persona_id: str) -> str: ...
 
@@ -54,6 +112,7 @@ class Logger(Protocol):
 
 @dataclass(frozen=True)
 class PluginConfig:
+    timezone: str
     session_list_mode: str
     session_list: tuple[str, ...]
     history_reference_days: int
@@ -87,6 +146,7 @@ class PluginConfig:
             retention_days = max(retention_days, history_days)
         scope = config.get("injection_time_scope")
         return cls(
+            resolve_timezone(config.get("timezone"))[0],
             config.get("session_list_mode", "whitelist"),
             tuple(sessions) if isinstance(sessions, (list, tuple)) else (),
             history_days,
@@ -213,13 +273,17 @@ class Environment:
     captured_at: str = ""
     active_plans: list[PlanSnapshot] = field(default_factory=list)
 
+    @property
+    def needs_weather_preview(self) -> bool:
+        return self.weather_source == "unknown" and not self.weather
+
     @classmethod
     def from_weather(
         cls, weather: DayWeather, holiday: str, plans: list[PlanSnapshot]
     ) -> Environment:
         return cls(
             holiday=holiday,
-            season=weather.season.label,
+            season=weather.season_label,
             weather_summary=weather.summary,
             weather=weather.slots,
             weather_source=weather.source,

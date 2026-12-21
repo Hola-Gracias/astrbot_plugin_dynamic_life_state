@@ -1,5 +1,15 @@
 {
-  "pages": {
+  "config": {
+    "history_reference_days": {
+      "description": "Schedule history reference days",
+      "hint": "The maximum number of recent successful schedules used as references. Set to 0 to omit history."
+    },
+    "history_retention_days": {
+      "description": "Schedule history retention days",
+      "hint": "History is pruned at midnight based on schedule dates in the selected time zone. Set to -1 to retain it indefinitely. Nonnegative values are raised to at least the reference days."
+    }
+  },
+  "views": {
     "schedule": {
       "title": "Life State Management",
       "description": "Manage schedules, weather, long-term plans, and generation preferences."

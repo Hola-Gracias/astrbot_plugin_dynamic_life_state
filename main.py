@@ -9,9 +9,10 @@ from astrbot.core.config.astrbot_config import AstrBotConfig
 from astrbot.core.provider.entities import ProviderRequest
 from astrbot.core.star.star_tools import StarTools
 
+from .core.models import PluginConfig
 from .core.service import LifeStateService
 from .core.webui import PLUGIN_NAME, SchedulePageApi
-from .utils.time_slot import CHINA_TIMEZONE, SystemClock
+from .utils.time_slot import SystemClock, resolve_timezone
 
 
 class DynamicLifeStatePlugin(Star):
@@ -23,16 +24,17 @@ class DynamicLifeStatePlugin(Star):
         self.service = None
 
     async def initialize(self):
+        _, tz = resolve_timezone(PluginConfig.from_mapping(self.config).timezone)
         self.service = LifeStateService(
             StarTools.get_data_dir(PLUGIN_NAME),
             self.config,
             self,
-            SystemClock(),
+            SystemClock(tz),
             logger,
         )
         self.service.initialize()
         self.page_api = SchedulePageApi(self.context, self.service)
-        self.scheduler = AsyncIOScheduler(timezone=CHINA_TIMEZONE)
+        self.scheduler = AsyncIOScheduler(timezone=tz)
         try:
             self.page_api.register()
             self.scheduler.add_job(
@@ -61,6 +63,9 @@ class DynamicLifeStatePlugin(Star):
         finally:
             if self.page_api:
                 self.page_api.unregister()
+
+    def save_config(self) -> None:
+        self.config.save_config()
 
     async def complete(self, provider_id: str, prompt: str, session_id: str) -> str:
         provider = (
