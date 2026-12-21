@@ -36,7 +36,7 @@ class DynamicLifeStatePlugin(Star):
         try:
             self.page_api.register()
             self.scheduler.add_job(
-                self.service.daily_generate,
+                self.service.midnight_generate,
                 "cron",
                 hour=0,
                 minute=0,
@@ -95,9 +95,28 @@ class DynamicLifeStatePlugin(Star):
             return value.get("system_prompt") or value.get("prompt", "")
         return getattr(value, "system_prompt", None) or getattr(value, "prompt", "")
 
-    def _is_gemini(self, origin: str) -> bool:
+    def _is_gemini(self, event: AstrMessageEvent, req: ProviderRequest) -> bool:
+        """Check per-request overrides before the session's default provider.
+
+        Args:
+            event: Message event that may select a provider for this turn.
+            req: Request that may override the provider's model.
+
+        Returns:
+            Whether the request uses Gemini or Google GenAI.
+        """
         try:
-            provider = self.context.get_using_provider(origin)
+            model = (getattr(req, "model", None) or "").lower()
+            if "gemini" in model or "googlegenai" in model:
+                return True
+
+            get_extra = getattr(event, "get_extra", None)
+            selected = get_extra("selected_provider") if callable(get_extra) else None
+            provider = (
+                self.context.get_provider_by_id(selected)
+                if isinstance(selected, str) and selected
+                else self.context.get_using_provider(event.unified_msg_origin)
+            )
             config = getattr(provider, "provider_config", None)
             if isinstance(config, dict):
                 kind = str(config.get("type", "")).lower()
@@ -112,10 +131,16 @@ class DynamicLifeStatePlugin(Star):
 
     @filter.on_llm_request()
     async def on_llm_request(self, event: AstrMessageEvent, req: ProviderRequest):
+        """为当前模型请求注入生活状态。
+
+        Args:
+            event: 触发模型请求的消息事件。
+            req: 即将发送给模型的请求。
+        """
         try:
             origin = event.unified_msg_origin
             text = await self.service.injection(
-                origin, req.contexts, lambda: self._is_gemini(origin)
+                origin, req.contexts, lambda: self._is_gemini(event, req)
             )
             if text:
                 req.extra_user_content_parts.append(TextPart(text=text).mark_as_temp())

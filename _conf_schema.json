@@ -21,14 +21,20 @@
     },
     "history_reference_days": {
         "type": "int",
-        "description": "历史状态参考天数",
-        "hint": "生成时可参考的最近成功历史状态数量。设为 0 时不参考历史日程。",
+        "description": "历史日程参考天数",
+        "hint": "生成时最多参考最近多少条成功生成的历史日程。设为 0 时不参考。",
         "slider": {
             "min": 0,
             "max": 7,
             "step": 1
         },
         "default": 3
+    },
+    "history_retention_days": {
+        "type": "int",
+        "description": "历史日程保存天数",
+        "hint": "按北京时间的日程日期计算，于每日 0 点清理。-1 表示永久保留。其他值必须为非负整数，实际保存天数至少等于历史日程参考天数。",
+        "default": 7
     },
     "llm_provider_id": {
         "type": "string",
