@@ -1,11 +1,15 @@
 name: astrbot_plugin_dynamic_life_state
 display_name: 动态生活状态
 desc: 为 Bot 生成一天的生活时间线，并在每次对话时注入当前时间段对应的状态。
-version: v1.0.0
+version: v1.1.0
 author: Hola-Gracias
 repo: https://github.com/Hola-Gracias/astrbot_plugin_dynamic_life_state.git
-astrbot_version: ">=4.24"
-pages:
+astrbot_version: ">=4.30"
+category: AI 对话
+tags:
+  - 虚拟生活
+views:
   - name: schedule
+    target: plugin_page
     title: 生活状态管理
     description: 管理日程与天气、长期规划和生成定制。
