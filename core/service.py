@@ -1,12 +1,12 @@
 import asyncio
+import sqlite3
 from collections.abc import Callable, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import asdict, replace
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 from ..utils.holiday import get_cn_holiday
-from ..utils.io import commit_json_files
 from ..utils.text import clean_multiline, clean_singleline, extract_command_args
 from ..utils.time_slot import (
     NATURAL_SLOT_RANGES,
@@ -19,8 +19,9 @@ from ..utils.weather import (
     CONDITION_ICONS,
     condition_icon,
     generate_day_weather,
-    weather_for_interval,
+    weather_at,
 )
+from ..utils.weather_forecast import fetch_weather_forecast
 from .compat import resolve_natural_slot_query, run_startup_migration
 from .formatter import format_state_view
 from .generator import Generator
@@ -38,25 +39,21 @@ from .models import (
     LIMITS,
     MAX_ACTIVE_PLANS,
     MAX_ARCHIVED_PLANS,
-    MAX_HISTORY_DAYS,
     OPTIONAL_TIMELINE_FIELDS,
     Clock,
-    LifeState,
+    DailyState,
+    DayWeather,
+    Environment,
     Logger,
     Plan,
     PluginConfig,
     RuntimePorts,
+    Schedule,
     WeatherSlot,
     parse_timeline,
 )
-from .prompt import build_prompt
-from .storage import (
-    CustomizationStore,
-    PlanStore,
-    StateStore,
-    WeatherOverrideStore,
-    document,
-)
+from .prompt import WEATHER_SUMMARY_INSTRUCTIONS, build_prompt
+from .storage import PlanStore, StateStore
 
 
 class LifeStateService:
@@ -74,42 +71,31 @@ class LifeStateService:
         self.ports = ports
         self.log = logger
         self.states = StateStore(data_dir)
-        self.overrides = WeatherOverrideStore(data_dir)
-        self.plans = PlanStore(data_dir)
-        self.custom = CustomizationStore(data_dir)
         self.generator = Generator(ports, clock, logger)
         self._state_lock = asyncio.Lock()
         self._generation_lock = asyncio.Lock()
         self._background: asyncio.Task | None = None
 
     def initialize(self) -> None:
-        run_startup_migration(
-            self.directory, self.raw_config, self.log, clock=self.clock
-        )
-        now = self.clock.now()
-        self.states.load()
-        self._settled_plans(now)
-        self.overrides.load(now.date().isoformat())
-        defaults = {
-            self.plans.path: document(plans=[]),
-            self.plans.archive_path: document(plans=[]),
-            self.overrides.path: document(overrides={}),
-            self.custom.path: self.custom.get(),
-        }
-        commit_json_files(
-            {path: data for path, data in defaults.items() if not path.exists()}
-        )
-        commit_json_files(
-            {
-                self.states.history / f"{d}.json": None
-                for d in self.states.history_dates()[MAX_HISTORY_DAYS:]
-            }
-        )
+        self.states.open()
+        try:
+            run_startup_migration(
+                self.states, self.raw_config, self.log, clock=self.clock
+            )
+            now = self.clock.now()
+            today = now.date().isoformat()
+            self.states.load(today)
+            self._settled_plans(now)
+            self.states.prune_weather(today)
+        except Exception:
+            self.states.close()
+            raise
 
     async def close(self) -> None:
         if self._background:
             self._background.cancel()
             await asyncio.gather(self._background, return_exceptions=True)
+        self.states.close()
 
     @asynccontextmanager
     async def _write(self):
@@ -119,22 +105,30 @@ class LifeStateService:
             yield self.clock.now()
 
     def _commit_plans(self, plans: list[Plan], archive: list[Plan], now: datetime):
-        changes = self.plans.changes(plans, archive)
         today = now.date().isoformat()
         current = self.states.current()
-        effective = self.plans.effective(plans, today)
+        effective = PlanStore.effective(plans, today)
         update = None
-        if current and current.date == today and current.active_plans != effective:
-            update = replace(current, active_plans=effective)
-        self.states.commit(update, changes)
+        if (
+            current
+            and current.date == today
+            and current.environment.active_plans != effective
+        ):
+            update = replace(
+                current,
+                environment=replace(current.environment, active_plans=effective),
+                updated_at=now.isoformat(),
+            )
+        with self.states.transaction(update):
+            self.states.save_plans(plans, archive)
 
-    def _settled_plans(self, now: datetime):
-        plans, archive = self.plans.load()
-        if self.plans.settle_expired(plans, archive, now):
+    def _settled_plans(self, now: datetime, *, persist=True):
+        plans, archive = self.states.load_plans()
+        if PlanStore.settle_expired(plans, archive, now) and persist:
             self._commit_plans(plans, archive, now)
         return plans, archive
 
-    async def generate(self, *, force: bool = False, extra: str = "") -> LifeState:
+    async def generate(self, *, force: bool = False, extra: str = "") -> DailyState:
         """Capture inputs under the short state lock and serialize all model calls.
 
         Args:
@@ -157,14 +151,17 @@ class LifeStateService:
                 async with self._state_lock:
                     plans, _ = self._settled_plans(now)
                     config = PluginConfig.from_mapping(self.raw_config)
-                    effective = self.plans.effective(plans, today)
-                    weather = self._weather(day, self.overrides.load(today))
-                    dates = [d for d in self.states.available_dates() if d < today]
-                    history = [
-                        self.states.get(d)
-                        for d in dates[: config.history_reference_days]
-                    ]
-                    custom = self.custom.get()
+                    effective = PlanStore.effective(plans, today)
+                    override = self.states.override(today)
+                    forecast = self.states.forecast(today)
+                    history = self.states.recent(today, config.history_reference_days)
+                    custom = self.states.customization()
+                if await self._capture_forecast(day, forecast):
+                    # Keep a successful forecast even if model generation fails.
+                    async with self._state_lock:
+                        with self.states.transaction():
+                            self.states.save_forecast(forecast)
+                weather = self._weather(day, override, forecast)
                 try:
                     holiday = get_cn_holiday(day)
                 except Exception as exc:
@@ -182,11 +179,45 @@ class LifeStateService:
                     extra,
                 )
                 state = await self.generator.generate(
-                    prompt, config, weather, holiday, effective
+                    prompt,
+                    config,
+                    weather,
+                    holiday,
+                    effective,
+                    [s.date for s in history],
                 )
                 async with self._state_lock:
-                    self.states.commit(state)
+                    with self.states.transaction(state):
+                        if weather.is_forecast:
+                            self.states.save_forecast(
+                                {
+                                    **forecast,
+                                    "summary": state.environment.weather_summary,
+                                }
+                            )
                 return state
+
+    async def midnight_generate(self) -> None:
+        """Prune history before the scheduled daily generation."""
+        async with self._generation_lock, self._state_lock:
+            now = self.clock.now()
+            try:
+                self.states.prune_weather(now.date().isoformat())
+            except sqlite3.Error as exc:
+                self.log.error(f"Weather cleanup failed: {exc}")
+            retention = PluginConfig.from_mapping(
+                self.raw_config
+            ).history_retention_days
+            if retention is None:
+                self.log.warning(
+                    "Invalid history_retention_days. Skipping history cleanup."
+                )
+            elif retention >= 0:
+                try:
+                    self.states.prune_history(now.date(), retention)
+                except sqlite3.Error as exc:
+                    self.log.error(f"History cleanup failed: {exc}")
+        await self.daily_generate()
 
     async def daily_generate(self):
         try:
@@ -194,12 +225,37 @@ class LifeStateService:
         except Exception as exc:
             self.log.error(f"Automatic life state generation failed: {exc}")
 
+    async def _capture_forecast(self, day: date, forecast: dict) -> bool:
+        today = day.isoformat()
+        if not forecast["enabled"] or (forecast["date"] == today and forecast["slots"]):
+            return False
+        try:
+            slots = await fetch_weather_forecast(forecast["place"], day)
+        except ValueError as exc:
+            self.log.warning(f"Weather forecast failed for {today}: {exc}")
+            return False
+        forecast.update(
+            date=today,
+            slots=slots,
+            summary="",
+            captured_at=self.clock.now().isoformat(),
+        )
+        return True
+
     @staticmethod
-    def _weather(day, overrides):
-        slots = [
-            WeatherSlot.from_dict(raw) for raw in overrides.get(day.isoformat(), [])
-        ]
-        return generate_day_weather(day, [s for s in slots if s])
+    def _weather(
+        day: date, override: list[WeatherSlot] | None, forecast: dict | None = None
+    ) -> DayWeather:
+        target = day.isoformat()
+        if override is not None:
+            return generate_day_weather(day, override, source="manual")
+        if forecast and forecast["date"] == target:
+            weather = generate_day_weather(day, forecast["slots"], source="forecast")
+            weather.summary = forecast["summary"] or weather.summary
+            weather.place = forecast["place"]
+            weather.captured_at = forecast["captured_at"]
+            return weather
+        return generate_day_weather(day)
 
     async def injection(
         self, origin: str, contexts: list, is_gemini: Callable[[], bool]
@@ -230,7 +286,9 @@ class LifeStateService:
                     self._background = asyncio.create_task(self.daily_generate())
                 return None
             slices = select_slice_window(
-                state.timeline, now.hour * 60 + now.minute, config.injection_time_scope
+                state.schedule.timeline,
+                now.hour * 60 + now.minute,
+                config.injection_time_scope,
             )
             text = build_injection_text(
                 state, slices, now, config.injection_content_fields
@@ -262,9 +320,11 @@ class LifeStateService:
     def _full_view(state, now, fields):
         today = state.date == now.date().isoformat()
         slices = (
-            select_slice_window(state.timeline, now.hour * 60 + now.minute, "full")
+            select_slice_window(
+                state.schedule.timeline, now.hour * 60 + now.minute, "full"
+            )
             if today
-            else [Slice(e) for e in state.timeline]
+            else [Slice(e) for e in state.schedule.timeline]
         )
         return format_state_view(
             format_projection(state, slices, now if today else None, fields),
@@ -317,10 +377,11 @@ class LifeStateService:
         else:
             if arg in NATURAL_SLOT_RANGES:
                 slices = [
-                    Slice(e) for e in resolve_natural_slot_query(state.timeline, arg)
+                    Slice(e)
+                    for e in resolve_natural_slot_query(state.schedule.timeline, arg)
                 ]
             else:
-                slices = select_slice_window(state.timeline, minute, "current")
+                slices = select_slice_window(state.schedule.timeline, minute, "current")
                 if arg:
                     now = now.replace(hour=minute // 60, minute=minute % 60)
             yield format_state_view(
@@ -389,11 +450,16 @@ class LifeStateService:
                 )
             daily = {}
             if state:
-                for key in ("season", "holiday", "schedule_summary", "style_summary"):
+                for key, value in (
+                    ("season", state.environment.season),
+                    ("holiday", state.environment.holiday),
+                    ("schedule_summary", state.schedule.schedule_summary),
+                    ("style_summary", state.schedule.style_summary),
+                ):
                     if key in fields:
-                        daily[key] = getattr(state, key)
+                        daily[key] = value
                 if "weather" in fields:
-                    daily["weather_summary"] = state.weather_summary
+                    daily["weather_summary"] = state.environment.weather_summary
             return {
                 **view,
                 "date": target,
@@ -407,10 +473,12 @@ class LifeStateService:
                 if is_today
                 else "",
                 "daily": daily,
-                "weather": [slot.to_dict() for slot in state.weather]
+                "weather": [slot.to_dict() for slot in state.environment.weather]
                 if state and "weather" in fields
                 else [],
-                "active_plans": [asdict(plan) for plan in state.active_plans]
+                "active_plans": [
+                    asdict(plan) for plan in state.environment.active_plans
+                ]
                 if state and "long_term_plans" in fields
                 else [],
             }
@@ -427,30 +495,35 @@ class LifeStateService:
         if target > tomorrow:
             raise ValueError("最多只能查看到明天。")
         state = self.states.get(target)
-        overrides = self.overrides.load(today)
-        manual = target in overrides
+        override = self.states.override(target) if target >= today else None
+        forecast = self.states.forecast(target)
+        manual = override is not None
         source = "none"
         slots, summary, season = [], "", ""
-        if manual or (target >= today and not (state and state.weather)):
-            weather = self._weather(day, overrides)
+        if manual or (target >= today and not (state and state.environment.weather)):
+            weather = self._weather(day, override, forecast)
             slots, summary, season = (
                 weather.slots,
                 weather.summary,
                 weather.season.label,
             )
-            source = "override" if manual else "generated"
+            source = "override" if manual else weather.source
         elif state:
             slots, summary, season = (
-                state.weather,
-                state.weather_summary,
-                state.season,
+                state.environment.weather,
+                state.environment.weather_summary,
+                state.environment.season,
             )
-            source = "state"
+            source = (
+                "forecast"
+                if state.environment.weather_source == "forecast"
+                else "state"
+            )
         payload = self._state_with_weather(state, slots) if state else None
         plans = payload["active_plans"] if payload else []
         if not state and target >= today:
-            active, _ = self._settled_plans(now)
-            plans = [asdict(p) for p in self.plans.effective(active, target)]
+            active, _ = self._settled_plans(now, persist=False)
+            plans = [asdict(p) for p in PlanStore.effective(active, target)]
         current = self.states.current()
         return {
             "bot_view": build_bot_view(
@@ -479,13 +552,22 @@ class LifeStateService:
             "season": season,
             "weather_source": source,
             "weather_override": manual,
+            "weather_forecast": {
+                "enabled": forecast["enabled"],
+                "place": forecast["place"],
+            },
+            "weather_manual_draft": [
+                slot.to_dict() for slot in self._weather(day, override).slots
+            ]
+            if source == "forecast" and target >= today
+            else None,
         }
 
     @staticmethod
-    def _state_with_weather(state: LifeState, slots: list[WeatherSlot]) -> dict:
+    def _state_with_weather(state: DailyState, slots: list[WeatherSlot]) -> dict:
         payload = state.to_dict()
-        for entry, row in zip(state.timeline, payload["timeline"]):
-            if slot := weather_for_interval(slots, entry.interval):
+        for entry, row in zip(state.schedule.timeline, payload["timeline"]):
+            if slot := weather_at(slots, entry.interval.start):
                 row["weather"] = {
                     **slot.to_dict(),
                     "icon": condition_icon(slot.condition),
@@ -510,33 +592,119 @@ class LifeStateService:
                 }
             updated = replace(
                 state,
-                timeline=entries,
-                holiday=clean_singleline(data.get("holiday"), LIMITS["short_text"])
-                or "无",
-                schedule_summary=clean_multiline(
-                    data.get("schedule_summary"), LIMITS["long_text"]
+                schedule=Schedule(
+                    entries,
+                    clean_multiline(data.get("schedule_summary"), LIMITS["long_text"]),
+                    clean_multiline(data.get("style_summary"), LIMITS["long_text"]),
                 ),
-                style_summary=clean_multiline(
-                    data.get("style_summary"), LIMITS["long_text"]
+                environment=replace(
+                    state.environment,
+                    holiday=clean_singleline(data.get("holiday"), LIMITS["short_text"])
+                    or "无",
                 ),
+                updated_at=now.isoformat(),
             )
             slots = (
-                updated.weather
-                or self._weather(now.date(), self.overrides.load(today)).slots
+                updated.environment.weather
+                or self._weather(now.date(), self.states.override(today)).slots
             )
-            payload = self._state_with_weather(updated, slots)
-            self.states.commit(updated)
-            return {
-                "date": today,
-                "state": payload,
-                "message": "日程已保存。",
-            }
+            with self.states.transaction(updated):
+                return {
+                    "date": today,
+                    "state": self._state_with_weather(updated, slots),
+                    "message": "日程已保存。",
+                }
 
     async def save_weather(self, data: dict) -> dict:
+        if "forecast" in data and "weather" not in data:
+            return await self._save_forecast_settings(data)
         return await self._change_weather(data, reset=False)
 
     async def reset_weather(self, data: dict) -> dict:
         return await self._change_weather(data, reset=True)
+
+    async def _save_forecast_settings(self, data: dict) -> dict:
+        async with self._write() as now:
+            target = iso_date(data.get("date"))
+            if target not in (now.date(), now.date() + timedelta(days=1)):
+                raise ValueError("只能编辑今天或明天的天气。")
+
+        message = "真实天气设置已保存。"
+        async with self._generation_lock:
+            async with self._state_lock:
+                day = self.clock.now().date()
+                today = day.isoformat()
+                state = self.states.current()
+                manual = self.states.override(today) is not None
+                settings = self._forecast_settings(data["forecast"])
+                forecast = self.states.forecast(today, settings)
+            captured = await self._capture_forecast(day, forecast)
+            async with self._state_lock:
+                with self.states.transaction():
+                    self.states.save_setting("forecast", settings)
+                    if captured:
+                        self.states.save_forecast(forecast)
+
+            if forecast["enabled"]:
+                weather = self._weather(day, None, forecast)
+                if not weather.is_forecast:
+                    message = "设置已保存，暂未获取到今日真实天气。"
+                elif state and state.date == today:
+                    previous_summary = forecast["summary"]
+                    try:
+                        if not previous_summary:
+                            config = PluginConfig.from_mapping(self.raw_config)
+                            forecast[
+                                "summary"
+                            ] = await self.generator.summarize_weather(
+                                weather, config, WEATHER_SUMMARY_INSTRUCTIONS
+                            )
+                    except Exception as exc:
+                        self.log.warning(f"Weather summary failed for {today}: {exc}")
+                        message = "已获取今日预报，天气摘要生成失败，当前天气保留。"
+                    else:
+                        weather.summary = forecast["summary"]
+                        update = None
+                        if not manual:
+                            env = Environment.from_weather(
+                                weather,
+                                state.environment.holiday,
+                                state.environment.active_plans,
+                            )
+                            if state.environment != env:
+                                update = replace(
+                                    state,
+                                    environment=env,
+                                    updated_at=self.clock.now().isoformat(),
+                                )
+                        if forecast["summary"] != previous_summary or update:
+                            async with self._state_lock:
+                                with self.states.transaction(update):
+                                    self.states.save_forecast(forecast)
+                        message = (
+                            "已获取今日真实天气，当前使用手动预设。"
+                            if manual
+                            else "今日真实天气已就绪。"
+                        )
+                else:
+                    message = "设置已保存，已获取今日真实天气。"
+        return {
+            **await self.get_state({"date": target.isoformat()}),
+            "message": message,
+        }
+
+    @staticmethod
+    def _forecast_settings(settings: object) -> dict:
+        if not isinstance(settings, dict):
+            raise ValueError("真实天气设置无效。")
+        enabled = settings.get("enabled")
+        place = settings.get("place")
+        if not isinstance(enabled, bool) or not isinstance(place, str):
+            raise ValueError("真实天气设置无效。")
+        place = place.strip()
+        if len(place) > 80 or (enabled and not place):
+            raise ValueError("请输入有效地点，例如北京或上海，最多 80 字。")
+        return {"enabled": enabled, "place": place}
 
     async def _change_weather(self, data: dict, reset: bool) -> dict:
         async with self._write() as now:
@@ -544,31 +712,42 @@ class LifeStateService:
             day = iso_date(data.get("date"))
             if day not in (today, today + timedelta(days=1)):
                 raise ValueError("只能编辑今天或明天的天气。")
-            overrides = self.overrides.load(today.isoformat())
             target = day.isoformat()
+            settings = (
+                self._forecast_settings(data["forecast"])
+                if "forecast" in data and not reset
+                else None
+            )
             if reset:
-                overrides.pop(target, None)
-                weather = generate_day_weather(day)
+                forecast = self.states.forecast(target)
+                # A captured forecast may still be waiting for its model summary.
+                weather = self._weather(
+                    day, None, forecast if forecast["summary"] else None
+                )
             else:
                 rows = data.get("weather")
                 if not isinstance(rows, list) or not rows:
                     raise ValueError("天气至少需要一个时段。")
                 slots = [WeatherSlot.from_dict(row) for row in rows]
-                if None in slots:
+                if any(
+                    slot is None or slot.time not in NATURAL_SLOT_RANGES
+                    for slot in slots
+                ):
                     raise ValueError("天气时段数据无效，请检查时段、天气与气温。")
-                weather = generate_day_weather(day, slots)
-                overrides[target] = [s.to_dict() for s in weather.slots]
-            changes = {self.overrides.path: document(overrides=overrides)}
+                weather = generate_day_weather(day, slots, source="manual")
             state = self.states.current()
             update = None
             if day == today and state and state.date == target:
-                update = replace(
-                    state,
-                    weather=weather.slots,
-                    weather_summary=weather.summary,
-                    season=weather.season.label,
+                environment = Environment.from_weather(
+                    weather, state.environment.holiday, state.environment.active_plans
                 )
-            self.states.commit(update, changes)
+                update = replace(
+                    state, environment=environment, updated_at=now.isoformat()
+                )
+            with self.states.transaction(update):
+                if settings:
+                    self.states.save_setting("forecast", settings)
+                self.states.save_override(target, None if reset else weather.slots)
             result = self._schedule_state(target, now)
             result["message"] = "天气已恢复为自动生成。" if reset else "天气已保存。"
             return result
@@ -576,7 +755,7 @@ class LifeStateService:
     async def list_plans(self, data: dict) -> dict:
         async with self._state_lock:
             now = self.clock.now()
-            plans, archive = self._settled_plans(now)
+            plans, archive = self._settled_plans(now, persist=False)
             return {
                 "active_plans": [asdict(p) for p in plans],
                 "archived_plans": [asdict(p) for p in archive],
@@ -585,15 +764,15 @@ class LifeStateService:
 
     async def save_plan(self, data: dict) -> dict:
         async with self._write() as now:
-            plans, archive = self._settled_plans(now)
-            self.plans.save(plans, data, now)
-            self.plans.settle_expired(plans, archive, now)
+            plans, archive = self._settled_plans(now, persist=False)
+            PlanStore.save(plans, data, now)
+            PlanStore.settle_expired(plans, archive, now)
             self._commit_plans(plans, archive, now)
             return {"message": "规划已保存。"}
 
     async def delete_plan(self, data: dict) -> dict:
         async with self._write() as now:
-            plans, archive = self._settled_plans(now)
+            plans, archive = self._settled_plans(now, persist=False)
             target = archive if data.get("archived") is True else plans
             plan = next((p for p in target if p.id == data.get("id")), None)
             if not plan:
@@ -604,7 +783,7 @@ class LifeStateService:
 
     async def restore_plan(self, data: dict) -> dict:
         async with self._write() as now:
-            plans, archive = self._settled_plans(now)
+            plans, archive = self._settled_plans(now, persist=False)
             plan = next((p for p in archive if p.id == data.get("id")), None)
             if not plan:
                 raise ValueError("找不到要恢复的归档规划。")
@@ -613,7 +792,7 @@ class LifeStateService:
                 raise ValueError("新的截止日期不能早于今天。")
             archive.remove(plan)
             plans.append(plan)
-            self.plans.save(
+            PlanStore.save(
                 plans, {**asdict(plan), "end_date": end, "enabled": True}, now
             )
             self._commit_plans(plans, archive, now)
@@ -621,8 +800,8 @@ class LifeStateService:
 
     async def get_customization(self, data: dict) -> dict:
         async with self._state_lock:
-            return self.custom.get()
+            return self.states.customization()
 
     async def save_customization(self, data: dict) -> dict:
         async with self._write() as now:
-            return self.custom.save(data, now)
+            return self.states.save_customization(data, now)

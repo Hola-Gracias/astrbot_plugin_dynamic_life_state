@@ -5,13 +5,14 @@ from dataclasses import asdict, dataclass, field
 from typing import Protocol
 
 from ..utils.time_slot import Clock as Clock
-from ..utils.time_slot import TimeInterval, iso_date, sorted_disjoint
+from ..utils.time_slot import TimeInterval, sorted_disjoint
 from ..utils.weather import DayWeather as DayWeather
 from ..utils.weather import SeasonProfile as SeasonProfile
 from ..utils.weather import WeatherSlot
 
-SCHEMA_VERSION = 1
-MAX_HISTORY_DAYS = 7
+SCHEMA_VERSION = 3
+MAX_HISTORY_REFERENCE_DAYS = 7
+DEFAULT_HISTORY_RETENTION_DAYS = 7
 MAX_ACTIVE_PLANS = 5
 MAX_ARCHIVED_PLANS = 50
 LIMITS = {
@@ -56,6 +57,7 @@ class PluginConfig:
     session_list_mode: str
     session_list: tuple[str, ...]
     history_reference_days: int
+    history_retention_days: int | None
     llm_provider_id: str
     persona_id: str
     injection_mode: str
@@ -75,11 +77,20 @@ class PluginConfig:
             history_days = int(config.get("history_reference_days", 3))
         except (TypeError, ValueError, OverflowError):
             history_days = 3
+        history_days = max(0, min(MAX_HISTORY_REFERENCE_DAYS, history_days))
+        retention_days = config.get(
+            "history_retention_days", DEFAULT_HISTORY_RETENTION_DAYS
+        )
+        if type(retention_days) is not int or retention_days < -1:
+            retention_days = None
+        elif retention_days >= 0:
+            retention_days = max(retention_days, history_days)
         scope = config.get("injection_time_scope")
         return cls(
             config.get("session_list_mode", "whitelist"),
             tuple(sessions) if isinstance(sessions, (list, tuple)) else (),
-            max(0, min(MAX_HISTORY_DAYS, history_days)),
+            history_days,
+            retention_days,
             config.get("llm_provider_id", ""),
             config.get("persona_id", ""),
             config.get("injection_mode", "extra_user_content_parts"),
@@ -185,51 +196,70 @@ class HistorySummary:
 
 
 @dataclass(slots=True)
-class LifeState:
-    date: str
+class Schedule:
     timeline: list[TimelineEntry]
-    holiday: str = "无"
-    season: str = ""
     schedule_summary: str = ""
     style_summary: str = ""
+
+
+@dataclass(slots=True)
+class Environment:
+    holiday: str = "无"
+    season: str = ""
     weather_summary: str = ""
     weather: list[WeatherSlot] = field(default_factory=list)
+    weather_source: str = "unknown"
+    place: str = ""
+    captured_at: str = ""
     active_plans: list[PlanSnapshot] = field(default_factory=list)
-    generated_at: str = ""
 
     @classmethod
-    def from_dict(cls, data: dict) -> LifeState:
-        iso_date(data.get("date"))
-        if data.get("schema_version") != SCHEMA_VERSION:
-            raise ValueError("生活状态文件版本不受支持。")
+    def from_weather(
+        cls, weather: DayWeather, holiday: str, plans: list[PlanSnapshot]
+    ) -> Environment:
         return cls(
-            date=data["date"],
-            timeline=parse_timeline(data.get("timeline")),
-            holiday=data.get("holiday") or "无",
-            season=data.get("season", ""),
-            schedule_summary=data.get("schedule_summary", ""),
-            style_summary=data.get("style_summary", ""),
-            weather_summary=data.get("weather_summary", ""),
-            weather=[
-                slot
-                for raw in data.get("weather", [])
-                if (slot := WeatherSlot.from_dict(raw))
-            ],
-            active_plans=[PlanSnapshot(**p) for p in data.get("active_plans", [])],
-            generated_at=data.get("generated_at", ""),
+            holiday=holiday,
+            season=weather.season.label,
+            weather_summary=weather.summary,
+            weather=weather.slots,
+            weather_source=weather.source,
+            place=weather.place,
+            captured_at=weather.captured_at,
+            active_plans=plans,
         )
 
+
+@dataclass(slots=True)
+class GenerationContext:
+    weather_source: str
+    weather_summary: str
+    place: str
+    active_plans: list[PlanSnapshot]
+    history_dates: list[str]
+
+
+@dataclass(slots=True)
+class DailyState:
+    date: str
+    schedule: Schedule
+    environment: Environment = field(default_factory=Environment)
+    generated_at: str = ""
+    updated_at: str = ""
+    generation_context: GenerationContext | None = None
+
     def to_dict(self) -> dict:
+        """Return the flat management view without private generation inputs."""
         return {
             "schema_version": SCHEMA_VERSION,
             "date": self.date,
-            "holiday": self.holiday,
-            "season": self.season,
-            "schedule_summary": self.schedule_summary,
-            "style_summary": self.style_summary,
-            "weather_summary": self.weather_summary,
-            "weather": [s.to_dict() for s in self.weather],
-            "active_plans": [asdict(p) for p in self.active_plans],
-            "timeline": [e.to_dict() for e in self.timeline],
+            "holiday": self.environment.holiday,
+            "season": self.environment.season,
+            "schedule_summary": self.schedule.schedule_summary,
+            "style_summary": self.schedule.style_summary,
+            "weather_summary": self.environment.weather_summary,
+            "weather": [s.to_dict() for s in self.environment.weather],
+            "active_plans": [asdict(p) for p in self.environment.active_plans],
+            "timeline": [e.to_dict() for e in self.schedule.timeline],
             "generated_at": self.generated_at,
+            "updated_at": self.updated_at,
         }
